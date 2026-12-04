@@ -1,5 +1,22 @@
 # Project Genesis — Roadmap
 
+> ## ⚠️ THIS DESCRIBES v1 — THE PROJECT HAS PIVOTED
+>
+> v1 (the symbolic architecture described below) measurably plateaued: **89
+> relations, 162 concepts, a 2-hop maximum reasoning chain**, and six
+> subsystems that never produced a row outside of tests. Root cause:
+> open-domain relation extraction was implemented with 30 regexes emitting
+> sentence fragments, so every faculty above it computed over a graph with
+> no structure in it.
+>
+> **v2 is being built in `genesis-v2/` using modern ML.** Read
+> [`PROJECT_BOARD.md`](../PROJECT_BOARD.md) first — it is the source of
+> truth for current state. This file is retained as the v1 record and as a
+> comparison baseline; milestones marked ✅ below were completed *for v1*
+> and several were never exercised on real data (see
+> [`docs/v2/SALVAGE_AUDIT.md`](../docs/v2/SALVAGE_AUDIT.md)).
+
+
 ## Vision
 
 Genesis is an attempt to build a system that can plausibly be said to **be, and think,

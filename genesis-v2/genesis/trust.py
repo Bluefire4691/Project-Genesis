@@ -225,10 +225,40 @@ class Declassification:
 # said DEFAULT 2, which meant WEB under the original numbering; renumbering the
 # lattice would silently have made unlabelled rows CORPUS — i.e. MORE trusted —
 # which is precisely the direction a security default must never drift.
+#: Stored integers are only meaningful relative to a lattice numbering. Bump
+#: this whenever a `Taint` member's integer value changes, and add a step to
+#: `_LATTICE_MIGRATIONS`. Without a version marker the same integer silently
+#: means a different tier before and after a renumbering.
+LATTICE_VERSION = 2
+
+#: v1 -> v2: CONSTITUTION and PRINCIPAL shared the value 0, so v1 numbered
+#: PRINCIPAL=0, CORPUS=1, WEB=2, QUARANTINE=3. v2 gives CONSTITUTION its own
+#: 0 and shifts the rest up by one. These are deliberately LITERAL integers:
+#: the v1 enum no longer exists, and writing `int(Taint.WEB)` here would make
+#: the migration mean something different after the next renumbering.
+#:
+#: v1's 0 maps to PRINCIPAL, not CONSTITUTION. Both are safe reads of an
+#: ambiguous value, and PRINCIPAL is the less trusted of the two — the only
+#: direction a security migration is allowed to guess in.
+_LATTICE_V1_TO_V2 = {0: 1, 1: 2, 2: 3, 3: 4}
+
+_LATTICE_MIGRATIONS: dict[int, dict[int, int]] = {1: _LATTICE_V1_TO_V2}
+
 TAINT_SCHEMA = f"""
 -- Integrity label on every claim. Defaults to the LEAST trusted ordinary tier
 -- (WEB), so a code path that forgets to label a row fails closed, not open.
 ALTER TABLE claim ADD COLUMN taint INTEGER NOT NULL DEFAULT {int(Taint.WEB)};
+
+-- Which numbering the stored integers are in. A database created by this DDL
+-- is born current; the ABSENCE of this table is what identifies a database
+-- written before the lattice was versioned. That makes the discriminator a
+-- property of the file rather than something a migration has to be told.
+CREATE TABLE IF NOT EXISTS trust_meta(
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO trust_meta(key, value)
+    VALUES ('lattice_version', '{LATTICE_VERSION}');
 
 CREATE TABLE IF NOT EXISTS declassification(
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -257,6 +287,133 @@ BEGIN
     );
 END;
 """
+
+
+# ---------------------------------------------------------------------------
+# Lattice migration — stored integers are not self-describing
+# ---------------------------------------------------------------------------
+#
+# Renumbering an IntEnum does not touch the rows already written under the old
+# numbering, so every one of them silently changes meaning. The v1 -> v2 shift
+# is the dangerous direction: a row stored as 2 meant WEB in v1 and reads as
+# CORPUS in v2, which is at or under every sink ceiling. Without this
+# migration, each pre-existing web claim becomes goal-seeding-eligible.
+#
+# The remap only ever RAISES the stored integer (less trusted), so the
+# `claim_taint_monotonic` trigger permits it without a declassification row —
+# the migration is fail-closed by construction, not by exemption.
+
+
+class LatticeVersionError(RuntimeError):
+    """The database's taint integers are in a numbering this code cannot read.
+
+    Like `TaintViolation`, this is a policy failure and not a transient one:
+    continuing would mean enforcing ceilings against mislabelled rows, which
+    is worse than refusing to start.
+    """
+
+
+def lattice_version(conn) -> int:
+    """The numbering the stored taint integers are in.
+
+    A database with no `trust_meta` table predates versioning and is v1.
+    """
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='trust_meta'"
+    ).fetchone()
+    if row is None:
+        return 1
+    row = conn.execute(
+        "SELECT value FROM trust_meta WHERE key='lattice_version'").fetchone()
+    return int(row[0]) if row else 1
+
+
+def migrate_taint_lattice(conn) -> list[str]:
+    """Bring stored taint integers up to `LATTICE_VERSION`.
+
+    Idempotent, and safe to call on every open. Returns a human-readable log
+    of what moved — empty if the database was already current — because a
+    silent security migration is one nobody can audit.
+    """
+    version = lattice_version(conn)
+    if version == LATTICE_VERSION:
+        return []
+    if version > LATTICE_VERSION:
+        raise LatticeVersionError(
+            f"database is at lattice v{version}, this build reads "
+            f"v{LATTICE_VERSION}; it was written by a newer Genesis")
+
+    log: list[str] = []
+    while version < LATTICE_VERSION:
+        mapping = _LATTICE_MIGRATIONS.get(version)
+        if mapping is None:
+            raise LatticeVersionError(
+                f"no migration from lattice v{version} to "
+                f"v{version + 1}; stored taint labels cannot be trusted")
+
+        # Both the labels and the declassification audit trail are in the old
+        # numbering. Remapping only one of them would break the trigger's
+        # from_taint/to_taint match and strand every past declassification.
+        for table, columns in (("claim", ("taint",)),
+                               ("declassification", ("from_taint", "to_taint"))):
+            if not _table_exists(conn, table):
+                continue
+            for column in columns:
+                for old, new in sorted(mapping.items(), reverse=True):
+                    moved = conn.execute(
+                        f"UPDATE {table} SET {column} = ? WHERE {column} = ?",
+                        (new, old)).rowcount
+                    if moved:
+                        log.append(
+                            f"v{version}->v{version + 1}: {table}.{column} "
+                            f"{old} -> {new} ({moved} rows)")
+                # Anything outside the known numbering is unlabelled as far as
+                # this code is concerned. Fail closed: least trusted ordinary
+                # tier, and say so loudly.
+                unknown = conn.execute(
+                    f"SELECT COUNT(*) FROM {table} "
+                    f"WHERE {column} NOT IN "
+                    f"({','.join('?' * len(mapping))})",
+                    tuple(mapping.values())).fetchone()[0]
+                if unknown:
+                    conn.execute(
+                        f"UPDATE {table} SET {column} = ? WHERE {column} "
+                        f"NOT IN ({','.join('?' * len(mapping))})",
+                        (int(Taint.QUARANTINE), *mapping.values()))
+                    log.append(
+                        f"v{version}->v{version + 1}: {table}.{column} "
+                        f"{unknown} rows had no known tier -> QUARANTINE")
+        version += 1
+
+    conn.execute("CREATE TABLE IF NOT EXISTS trust_meta("
+                 "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("INSERT INTO trust_meta(key, value) VALUES('lattice_version', ?) "
+                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                 (str(LATTICE_VERSION),))
+    conn.commit()
+    log.append(f"stamped lattice_version = {LATTICE_VERSION}")
+    return log
+
+
+def assert_lattice_current(conn) -> None:
+    """Startup guard. Call before any sink check reads a stored label.
+
+    Enforcement over rows in an unknown numbering is not enforcement; it is
+    the appearance of it, which is the failure mode this whole module exists
+    to avoid.
+    """
+    version = lattice_version(conn)
+    if version != LATTICE_VERSION:
+        raise LatticeVersionError(
+            f"database is at lattice v{version}, code expects "
+            f"v{LATTICE_VERSION}; run migrate_taint_lattice() first — stored "
+            f"taint integers mean different tiers in the two numberings")
+
+
+def _table_exists(conn, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,)).fetchone() is not None
 
 
 def sink_report() -> str:
