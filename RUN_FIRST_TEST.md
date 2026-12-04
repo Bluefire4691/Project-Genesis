@@ -1,87 +1,86 @@
-# Running the first test — RX 9070 XT, Windows
+# Running the falsification test — Windows, RX 9070 XT
 
-You need **one thing**: an OpenAI-compatible endpoint serving a local model.
-Any of the three routes below gives you that. Pick the first one that works
-and move on — the falsification test does not care which serves it.
+Board item **0.3**. The question: v1's extractor is 30 regexes producing
+fragments like `dogs PREDATES "using smell"`. Swap in an LLM extractor —
+does inference reach leave zero and stay there?
 
-> **Throughput does not matter here.** The test reads a few dozen documents.
-> Even the slowest option finishes it. Backend benchmarking is board item
-> 0.2b and comes *later*, once the experiment has an answer.
+Four commands.
 
 ---
 
-## Route A — LM Studio *(easiest, recommended for the first run)*
-
-1. Install from **<https://lmstudio.ai>**.
-2. Search in-app for **`Qwen3 8B`**, download a **Q4_K_M** GGUF (~5 GB).
-   LM Studio detects the 9070 XT and picks a GPU runtime for you.
-3. Left sidebar → **Developer** (`>_` icon) → load the model → **Start Server**.
-4. Note the port — LM Studio uses **1234** by default.
+## 0. Back up first *(two minutes, the only irreversible step)*
 
 ```bat
-set GENESIS_LLM_URL=http://127.0.0.1:1234/v1/chat/completions
+backup_genesis_data.bat
 ```
 
-Why this first: one installer, a built-in model browser, automatic AMD GPU
-detection, and a server toggle. No scripting, nothing to go wrong.
+Then copy `backups\` somewhere off this machine. `data\` is gitignored, so
+`genesis_memory.db` and `interaction_log.db` (~3,000 logged conversations)
+exist in exactly one place, and `fresh_start_genesis.bat` deletes them after
+a single `YES`.
+
+`preflight.bat` **fails** without a backup. That is deliberate.
 
 ---
 
-## Route B — Ollama
-
-1. Install from **<https://ollama.com/download>** (ships ROCm support for AMD).
-2. In a terminal:
-   ```bat
-   ollama pull qwen3:8b
-   ollama serve
-   ```
+## 1. Get the code
 
 ```bat
-set GENESIS_LLM_URL=http://127.0.0.1:11434/v1/chat/completions
+update_genesis.bat
 ```
-
-> I argued against Ollama earlier on **performance** — its llama.cpp
-> vendoring lags and benchmarks ~54–65% slower on AMD. That matters for the
-> always-on agent later. It is irrelevant for running this experiment.
 
 ---
 
-## Route C — llama.cpp directly *(fastest, most setup)*
+## 2. Start a local model
 
 ```bat
-setup_llamacpp.bat
-setup_llamacpp.bat -Backend rocm    :: RDNA4 is supported; wins prefill
-setup_llamacpp.bat -Backend cpu     :: last resort, still works
+start_llm.bat
 ```
 
-Default endpoint is `http://127.0.0.1:8080/v1/chat/completions`, which is
-what the code already expects — no env var needed.
+Fully automatic: probes for a server already running → finds or installs
+Ollama (winget, else a direct silent install) → starts the background
+service → pulls `qwen3:8b` (~5 GB) → verifies a real generation before
+reporting ready. Nothing to download by hand, no window to keep open, and
+no environment variable to set — it writes `.llm_endpoint`, which the test
+discovers on its own.
 
-**If the script can't find an asset**, do it by hand in ~5 minutes:
+<details>
+<summary>If it fails, or you'd rather use something else</summary>
 
-1. Open <https://github.com/ggml-org/llama.cpp/releases>
-2. Grab a recent build's `llama-<build>-bin-win-vulkan-x64.zip`
-   (or `...-hip-radeon-x64.zip` for ROCm)
-3. Extract so `llama-server.exe` sits directly in `Project-Genesis\llama\`
-4. Put any **Qwen3-8B Q4_K_M** `.gguf` in `Project-Genesis\models\`
-5. Run:
-   ```bat
-   llama\llama-server.exe -m models\Qwen3-8B-Q4_K_M.gguf ^
-       --host 127.0.0.1 --port 8080 -c 8192 -ngl 99 --jinja
-   ```
+Any OpenAI-compatible server works; the test probes ports **11434**, **8080**
+and **1234** in that order.
+
+- **LM Studio** — <https://lmstudio.ai>, search `Qwen3 8B`, download a
+  Q4_K_M, then Developer → Start Server (port 1234).
+- **llama.cpp directly** — `setup_llamacpp.bat`, or
+  `setup_llamacpp.bat -Backend rocm` for RDNA4, or `-Backend cpu`.
+  Fastest, most setup. Port 8080.
+- **Manual** — put any Qwen3-8B Q4_K_M `.gguf` in `models\`, extract
+  llama.cpp into `llama\`, then:
+  ```bat
+  llama\llama-server.exe -m models\Qwen3-8B-Q4_K_M.gguf ^
+      --host 127.0.0.1 --port 8080 -c 8192 -ngl 99 --jinja
+  ```
+
+Throughput does not matter here — this reads a few dozen documents.
+Backend benchmarking is board item 0.2b and comes afterwards.
+</details>
 
 ---
 
-## Then, in a second terminal
+## 3. Check
 
 ```bat
 preflight.bat
 ```
 
-If you used Route A or B, set `GENESIS_LLM_URL` **in that same terminal**
-first — preflight checks port 8080 by default.
+Verifies Python, the backup, the v1 database, that a server answers, and
+that it actually generates — discovering the endpoint and the model name the
+same way the test does. Each failure names its own fix.
 
-When it's green:
+---
+
+## 4. Run it
 
 ```bat
 cd project-genesis
@@ -91,18 +90,38 @@ python falsification_test.py --corpus live --glossary
 
 ---
 
-## What to send back
+## Reading the result
 
-From the **`live`** corpus specifically (the designed corpus only measures a
-ceiling — see the construct warning the script prints):
+**Use the `live` corpus.** The designed corpus is hand-written prose that
+happens to suit the old regexes, so it measures a ceiling, not a diagnosis —
+the script prints a construct warning saying so.
 
-| Metric | v1 baseline | Meaning |
+| Metric | v1 live DB | Meaning |
 |---|---|---|
-| **Inference reach** | **0** | Derived relations. The headline: did it leave zero? |
-| **Bridge nodes** | **1** | Concepts that are both subject and object — what makes chains possible |
+| **Inference reach** | **0** derived over live concepts | *The headline.* Did it leave zero and stay there? |
+| **Bridge nodes** | **5** | Concepts appearing as both subject and object — what makes chains possible |
 | **Max chain** | **2** | Longest reasoning path |
-| **Singleton rate** | **94%** | Concepts appearing once — the garbage proxy |
+| **Singleton rate** | **~91%** | Concepts appearing exactly once — the garbage proxy |
+| Total relations | **89** over 162 concepts | After eight months |
 
-Also glance at **triples proposed vs. kept**. If the LLM arm looks bad *and*
-that ratio is poor, the **prompt** failed, not the architecture — fixable,
-not a verdict.
+*(Baselines read from the live DB and from `falsification_test.py`. The
+`relation_inferences` table holds 4 rows from earlier runs; reach over the
+sampled live concepts is 0, which is the figure the experiment moves.)*
+
+### Before believing any verdict
+
+**Check `LLM extractor: N calls, M failures` first.** A run where the
+transport broke produces the same column of zeros as a genuine negative.
+The harness now prints `VOID` and refuses a verdict when ≥50% of calls fail
+— but a *partial* failure rate still deserves a look.
+
+- **Many failures** → connection problem, not a finding. The diagnostics
+  name the model, endpoint and last error.
+- **Low `triples kept` vs `proposed`** → the prompt or the canonicalizer is
+  rejecting good output. Fixable, not a verdict.
+- **Reach rises and stays** → the extractor was the bottleneck; v1 is
+  salvageable (board 0.4).
+- **Reach stays at zero with healthy call counts** → the problem is above
+  the extractor; the rewrite is justified on evidence.
+
+Paste the whole output back, including the diagnostics lines.
