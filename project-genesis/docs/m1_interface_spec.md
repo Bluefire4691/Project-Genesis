@@ -1,3 +1,10 @@
+> **Historical design record.** Written April 2026, before the v2 pivot. Kept
+> because the reasoning is still the reasoning; read
+> [`../../PROJECT_BOARD.md`](../../PROJECT_BOARD.md) for what is actually
+> being built now.
+
+---
+
 # M1 Interface Specification
 ## The Survival OS Contract
 

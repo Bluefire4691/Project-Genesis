@@ -24,12 +24,18 @@ A local, always-on learning agent. Portable by construction.
    handles, no vendor exceptions.
 5. **The scoreboard comes before the player.** v1 ran eight months without an
    evaluation harness and could not tell a stalled system from a slow one.
+6. **Provenance is enforced in Python, not asked for in the prompt.** Every
+   value carries an integrity label; propagation takes the MAX; privileged
+   sinks have ceilings. Delimiter defenses are theater against a frozen
+   model — it infers speaker role from writing style, not from tags — so the
+   boundary is a type the untrusted path cannot cross. See `genesis/trust.py`
+   and `genesis/prompting.py`.
 
 ## Quick start
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest tests/ -q          # 31 tests, no model required
+python -m pytest tests/ -q          # 112 tests, no model required
 python tools/lint_vendor_strings.py .
 ```
 
@@ -40,11 +46,22 @@ retrieval and clustering logic can be tested meaningfully rather than trivially.
 ## Layout
 
 ```
-genesis/backends/
-  base.py       four interfaces + typed errors + alias registry
-  llamacpp.py   llama-server client (generation, embeddings, reranking)
-  probe.py      hardware detection, micro-benchmark, per-workload selection
-  fake.py       deterministic test doubles
+genesis/
+  trust.py      integrity lattice: taint labels, MAX propagation, sink
+                ceilings, auditable declassification, the SQLite trigger
+                that no Python path can bypass, and the lattice-version
+                migration (stored integers are not self-describing)
+  prompting.py  channel separation: Instruction / Untrusted as distinct
+                types, untrusted text sanitized and fenced with a per-build
+                nonce, schema constraint enforced at build time
+  backends/
+    base.py       four interfaces + typed errors + alias registry
+    llamacpp.py   llama-server client (generation, embeddings, reranking)
+    probe.py      hardware detection, micro-benchmark, per-workload selection
+    fake.py       deterministic test doubles
 tools/
   lint_vendor_strings.py   CI guard: portability + trust-namespace separation
+tests/
+  test_trust_and_prompting.py   red-team payload corpus + lattice migration
+  test_backends.py              interface conformance against the doubles
 ```

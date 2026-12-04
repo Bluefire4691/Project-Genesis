@@ -134,7 +134,7 @@ vendor-specific, and describe this as "should work, unverified" — never as
 
 ---
 
-## 2. Model roster (all local, fits 16 GB)
+## 3. Model roster (all local, fits 16 GB)
 
 | Role | Model | Runs on | Trainable? |
 |---|---|---|---|
@@ -164,7 +164,7 @@ base LLM is frozen because it is the collapse firewall.
 
 ---
 
-## 3. Component map
+## 4. Component map
 
 ```
               ┌──────────────── WAKE LOOP ────────────────┐
@@ -201,7 +201,7 @@ base LLM is frozen because it is the collapse firewall.
 
 ---
 
-## 4. Memory — one SQLite file is the entity
+## 5. Memory — one SQLite file is the entity
 
 Copy the file = fork the individual. `sqlite-vec` for ANN, `FTS5` for BM25,
 ordinary tables for the rest. No server, no Docker, backs up to a USB stick.
@@ -241,7 +241,7 @@ ranker and world model.
 
 ---
 
-## 5. Learning — what durably changes
+## 6. Learning — what durably changes
 
 Three loci, all viable on AMD.
 
@@ -269,7 +269,7 @@ auto-rollback.
 
 ---
 
-## 6. Intrinsic motivation — computed, not tuned
+## 7. Intrinsic motivation — computed, not tuned
 
 Per candidate topic cluster `c` (clusters from HDBSCAN in embedding space, so
 the topic vocabulary grows on its own):
@@ -297,7 +297,7 @@ The four `w` weights are the **only** remaining hand-set numbers. They stay at
 
 ---
 
-## 7. Knowing what it knows
+## 8. Knowing what it knows
 
 - **Calibration:** semantic entropy — sample k=8 at T=1.0, cluster by
   bidirectional NLI, entropy over clusters. Train a semantic-entropy probe on
@@ -315,7 +315,7 @@ The four `w` weights are the **only** remaining hand-set numbers. They stay at
 
 ---
 
-## 8. Collapse defenses
+## 9. Collapse defenses
 
 1. **Frozen base + frozen embedder** — the representation space cannot drift.
 2. **Facts never enter weights** — anything falsifiable lives in SQLite with provenance.
@@ -323,17 +323,26 @@ The four `w` weights are the **only** remaining hand-set numbers. They stay at
 4. **Verifier gate** — a self-generated claim is only durable if it entails from
    a cited source chunk under NLI, has no open contradiction, and has survived
    ≥7 days without refutation.
-5. **No weight training in v2** — the strongest defense of all, free on AMD.
+5. **No weight training in v2** — the strongest defense of all. Note this is
+   now a *scheduling* decision, not a hardware one: §1 retracts the claim
+   that AMD blocks QLoRA. It is deferred on merit (collapse risk, slow
+   feedback, unmeasurable until C4 exists) and is reversible.
 
 ---
 
-## 9. Minimum Viable Entity (4 weeks)
+## 10. Minimum Viable Entity (4 weeks)
 
-Stack: Ollama (Qwen3-8B Q4_K_M + Qwen3-Embedding-0.6B) → Python 3.12 → one
-SQLite file with `sqlite-vec` + FTS5.
+Stack: `llama-server` (Qwen3-8B Q4_K_M + Qwen3-Embedding-0.6B) → Python 3.12
+→ one SQLite file with `sqlite-vec` + FTS5. Ollama is the drop-in fallback
+and is what `start_llm.bat` installs for a first run, because it is the one
+that sets itself up unattended; §2 gives the measured reason the primary is
+llama-server.
 
-- **Week 1** — episode stream; chunk+embed ingest from Wikipedia/RSS; hybrid
-  retrieval with the fixed Generative-Agents prior; chat loop.
+- **Week 1** — episode stream; chunk+embed ingest from the pinned corpus of
+  `CORPUS.md` (HotpotQA's Wikipedia dump as the spine, Simple Wikipedia for
+  the dev loop) — **not** live Wikipedia or RSS, because C1 divergence is
+  only measurable against a fixed, version-locked corpus; hybrid retrieval
+  with the fixed Generative-Agents prior; chat loop.
 - **Week 2** — world model MLP + RND + LP bandit topic chooser (~150 lines; the
   entire intrinsic-motivation section).
 - **Week 3** — sleep pass: cluster → reflect → claims with `parent_ids` → NLI
@@ -351,7 +360,8 @@ provenance DAG to a URL; kill the process and one file restores everything.
 
 **That is the falsifiable core of the whole project.** If two instances don't
 diverge, or LP doesn't decay on mastered topics, the architecture is wrong —
-and we learn it in a month instead of at 44k lines.
+and we learn it in a month instead of at 48k lines (v1 is 25,908 lines of
+`src/` plus 16,737 of tests).
 
 ---
 
@@ -360,6 +370,10 @@ and we learn it in a month instead of at 44k lines.
 1. Whether the LP signal is stable on text at this scale — embedding-space
    prediction error may be dominated by stylistic rather than semantic variance.
    **Instrument early**; fallback is per-cluster NLL under the frozen base.
-2. Whether ROCm or Vulkan is the better Ollama backend on this specific card.
-   **Spike in week 0.**
-3. The four `w` weights in §6.
+2. ~~Whether ROCm or Vulkan is the better Ollama backend on this specific
+   card.~~ **Partly answered** — §1 has the measured RDNA4 figures: ROCm
+   wins prefill, Vulkan wins decode, so the choice is per-workload rather
+   than global. What remains open is whether that split holds for the
+   embedding and reranking workloads, which §1 did not measure. Board item
+   0.2b.
+3. The four `w` weights in §7.

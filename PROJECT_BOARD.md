@@ -36,15 +36,25 @@ accumulated individuality, calibrated self-knowledge.
 
 > Cheap, decisive work before committing to a rewrite.
 
-| # | Task | Definition of Done | Priority |
-|---|---|---|---|
-| 0.1 | **Back up the live databases** | `backup_genesis_data.bat` run; copy stored **off** the machine. `interaction_log.db` (4,580 conversations) is irreplaceable and one `del` away from gone. | 🔴 **DO TODAY** |
-| 0.2 | **Compute abstraction + capability probe** | Four backend interfaces (`LLMBackend`, `EmbeddingBackend`, `RerankBackend`, `TrainerBackend`), NumPy-only boundary, startup probe that enumerates available runtimes and **micro-benchmarks** to pick per-workload winners. CI grep rejecting vendor strings outside `backends/`. | 🔴 |
-| 0.2b | Backend spike | `llama-server` built with both ROCm and Vulkan; pp512/tg128 recorded for Qwen3-8B Q4_K_M; winners pinned per workload by measurement, not guess. | 🔴 |
-| 0.3 | **Falsification test on v1** | Swap `processors/text.py` regexes for a local-LLM extractor emitting canonical triples. Re-run `knowledge_eval.py`. **Question: does inference reach rise above zero and stay there?** | 🔴 |
-| 0.4 | Decide: patch or rebuild | If 0.3 lights up the graph → v1 salvage is real and v2 inherits a working corpus. If chains still don't form → the bottleneck is architectural, rewrite is justified. **Either way we learn it in a week, not a year.** | 🔴 |
+| # | Task | Definition of Done | Priority | Status |
+|---|---|---|---|---|
+| 0.1 | **Back up the live databases** | `backup_genesis_data.bat` run; copy stored **off** the machine. `interaction_log.db` (**8,179 rows** — 2,516 of them Genesis's own utterances, 230 human interventions, the rest machine telemetry) is irreplaceable and one `del` away from gone. | 🔴 **DO TODAY** | ⬜ not done — needs the operator at the machine |
+| 0.2 | **Compute abstraction + capability probe** | Four backend interfaces (`LLMBackend`, `EmbeddingBackend`, `RerankBackend`, `TrainerBackend`), NumPy-only boundary, startup probe that enumerates available runtimes and **micro-benchmarks** to pick per-workload winners. CI grep rejecting vendor strings outside `backends/`. | 🔴 | ✅ landed — `genesis-v2/genesis/backends/`, guard in `tools/lint_vendor_strings.py`, enforced by `.github/workflows/ci.yml` |
+| 0.2b | Backend spike | `llama-server` built with both ROCm and Vulkan; pp512/tg128 recorded for Qwen3-8B Q4_K_M; winners pinned per workload by measurement, not guess. | 🔴 | 🟡 partial — RDNA4 generation figures recorded in `docs/v2/ARCHITECTURE_V2.md` §1; embedding and rerank workloads not yet measured |
+| 0.2c | **Trust lattice + channel separation** | Integrity labels with MAX propagation, sink ceilings, auditable declassification, a SQLite trigger no Python path can bypass, a versioned lattice with migration; `Instruction`/`Untrusted` as distinct types with no constructor between them; untrusted text sanitized and fenced with a per-build nonce; schema constraint enforced at build time. | 🔴 | ✅ landed — `genesis-v2/genesis/trust.py`, `genesis-v2/genesis/prompting.py`, 112 tests incl. a red-team payload corpus |
+| 0.3 | **Falsification test on v1** | Swap `processors/text.py` regexes for a local-LLM extractor emitting canonical triples. Re-run `knowledge_eval.py`. **Question: does inference reach rise above zero and stay there?** | 🔴 | 🟡 harness built and self-tested (`falsification_test.py`, `tests/test_falsification_harness.py`); **awaiting a run against a live model on the operator's machine** — see `RUN_FIRST_TEST.md` |
+| 0.4 | Decide: patch or rebuild | If 0.3 lights up the graph → v1 salvage is real and v2 inherits a working corpus. If chains still don't form → the bottleneck is architectural, rewrite is justified. **Either way we learn it in a week, not a year.** | 🔴 | ⬜ blocked on 0.3 |
 
 **Phase gate:** 0.3's result is recorded in this file with numbers before Phase 2 starts.
+
+> **0.3 has not produced a verdict yet, and one earlier run must not be
+> mistaken for one.** That run printed "H1 NOT SUPPORTED" while all 61 of its
+> model calls had failed. The harness now refuses a verdict on any of the
+> seven known routes to an untestable zero — transport failure, documents
+> never attempted, zero triples proposed, everything rejected by the filter,
+> a response with no `triples` field, a confidence band too low for any edge
+> to join a chain, and the two arms not seeing the same input. Do not record
+> a result here that the harness marked `VOID`.
 
 ---
 
@@ -142,7 +152,7 @@ redesign it rather than building on top of it.
 |---|---|
 | **Research** | Literature; keeps `RESEARCH_SURVEY.md` current; vets every technique against a citation before adoption |
 | **ML Architecture** | `ARCHITECTURE_V2.md`; model roster; the learning loci; says no to exotic components |
-| **Infrastructure** | Ollama/ROCm, vector store, process split, dependency pinning, crash recovery |
+| **Infrastructure** | `llama-server`/ROCm/Vulkan (Ollama only as the fallback — see the Ledger), vector store, process split, dependency pinning, crash recovery |
 | **Evaluation / Red Team** | `EVALUATION.md`; owns the phase gates; **has veto authority** on "it feels like it's working" |
 | **Salvage** | `SALVAGE_AUDIT.md`; what ports from v1; the DO-NOT-RELEARN list |
 

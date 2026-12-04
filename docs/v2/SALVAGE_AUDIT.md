@@ -41,7 +41,14 @@ They are tested, not exercised. That is the most important fact in this audit.
 ## 1. Data preservation
 
 **Migrate — irreplaceable:**
-- `interaction_log` (**4,580 rows**) — the only record of what was actually said, both ways. **Highest-value table in the project.**
+- `interaction_log` (**8,179 rows**) — the only record of what was actually
+  said, both ways. Still the highest-value table, but read the breakdown
+  before relying on it: `system_event` 2,917, `genesis_expr` 2,516,
+  `observer_report` 2,516, **`intervention` 230**. Only those 230 rows are
+  human input. "4,580 conversations" appeared in three documents and was
+  wrong twice over — wrong total, and "conversations" for a table that is
+  mostly machine telemetry. Genesis's 2,516 utterances are the irreplaceable
+  part; the human half of the corpus is small enough to read in an evening.
 - `decision_log`, `reflections`, `research_proposals` — Genesis's own authored artifacts.
 - `hypotheses`, `belief_revisions` — the record of being wrong.
 - `goals` where `origin='conversation'` — encodes stated human intent.
@@ -66,8 +73,10 @@ They are tested, not exercised. That is the most important fact in this audit.
   with timed acquire. Learned the hard way over four commits.
 - **Test conventions — KEEP; most tests — DISCARD.** The tempfile-`_brain()`
   factory, near-zero mocking, layer-scoped tests are correct discipline. But
-  ~900 of 1,277 tests pin heuristics being deleted. Add `conftest.py` + pytest
-  config in v2 (v1 had neither).
+  roughly two-thirds of v1's 1,416 tests pin heuristics being deleted. v2
+  ships a `pyproject.toml` with the pytest config; neither tree has a
+  `conftest.py` and neither needs one, since each suite inserts its own
+  path.
 - **`.bat` launchers — KEEP.** Verifying deps *before* deleting the DB is the
   right instinct.
 - **Eval scripts (`knowledge_eval.py`, `research_eval.py`) — KEEP.** Behavioral

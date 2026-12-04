@@ -1,3 +1,19 @@
+> ## ⚠️ Describes **v1**, which has measurably plateaued
+>
+> Written in the present tense about capabilities that exist as code and run, but which the measurements do not support. Read it as a map of what was built, not of what works.
+>
+> v1 reached 89 relations over 162 concepts with a 2-hop maximum reasoning
+> chain, and six subsystems (goals, values, inference programs,
+> contradictions, belief revision, source trust) never produced a row
+> outside of tests. The root cause was open-domain relation extraction
+> implemented as 30 regexes emitting sentence fragments, so every faculty
+> above it computed over a graph with no structure in it.
+>
+> **Current plan: [`../../PROJECT_BOARD.md`](../../PROJECT_BOARD.md). v2
+> design record: [`../../docs/v2/`](../../docs/v2/).**
+
+---
+
 # Genesis — Architecture Overview
 
 **What Genesis is:** A continuously-running autonomous learning system that

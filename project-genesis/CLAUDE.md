@@ -1,3 +1,24 @@
+> ## ⚠️ PROJECT PIVOTED — READ `../PROJECT_BOARD.md` FIRST
+>
+> This document describes **v1**, the symbolic architecture. v1 measurably
+> plateaued: 89 relations, 162 concepts, 2-hop maximum reasoning chains, and six
+> subsystems (goals, values, inference programs, contradictions, belief
+> revision, source trust) that never produced a single row outside of tests.
+>
+> **Root cause:** open-domain relation extraction was implemented with 30
+> regexes emitting sentence fragments, so every faculty above it computed over a
+> graph with no structure in it.
+>
+> v2 is being built in parallel using modern ML (local LLM extraction,
+> embeddings, prediction-error-driven motivation, learned retrieval). v1 is
+> retained as reference and comparison baseline. See `../PROJECT_BOARD.md`,
+> `../docs/v2/`.
+>
+> **Two rules below are formally REVERSED for v2** — see the Ledger in
+> `../PROJECT_BOARD.md`.
+
+---
+
 # CLAUDE.md — Project Genesis
 
 This file provides context for Claude Code sessions working on Project Genesis.
@@ -119,7 +140,12 @@ layers. The survival OS runs beneath every cycle regardless of what higher layer
 
 ---
 
-## Current Milestone: M29 complete — all planned milestones through M33 shipped
+## Milestones: all planned milestones shipped (M1–M36)
+
+*The header previously read "M29 complete — through M33 shipped" while
+the table below listed M36. Milestone numbering also ran out of order
+(M33 and M35 landed after M36); the table is ordered as built. None of
+this is a roadmap any more — see the pivot banner at the top.*
 
 **Full milestone history is in `ROADMAP.md`.** This table is kept brief here to avoid
 duplication; the roadmap is the authoritative source of truth for project state.
@@ -131,7 +157,7 @@ duplication; the roadmap is the authoritative source of truth for project state.
 | M14–M19 | ✅ | Observer calibration, prediction-error salience, processor voting, active curiosity, belief revision, spreading activation |
 | M20–M22 | ✅ | Autonomous cognitive loop, knowledge synthesis, pattern transfer |
 | M23–M24 | ✅ | Progressive language acquisition (Stage 0→3), conversational on-demand learning |
-| Infrastructure | ✅ | Assess→Stabilise→Verify→Realign cycle; DEF-001/002/003 fixed; all except:pass → error_log; 906 tests |
+| Infrastructure | ✅ | Assess→Stabilise→Verify→Realign cycle; DEF-001/002/003 fixed; all except:pass → error_log; 1,416 tests |
 | M25 | ✅ | Autonomous web browsing: Playwright + requests + trafilatura; robots.txt; rate limiting; paywall detection + user escalation; serendipitous link following driven by spreading activation |
 | M26 | ✅ | Drive system: five biological-analog internal pressures (hunger/frustration/anticipation/boredom/dissonance) that update each cycle, persist across sessions, and surface in conversation |
 | M27 | ✅ | Self-model: Genesis knows what it knows — callable read-only view (`brain.self_model(concept)`) over coverage, confidence, contested beliefs, with honest verdict tiers (unknown/sparse/partial/solid); "how well do you understand X?" answers from measurement, not performance |
@@ -179,28 +205,9 @@ duplication; the roadmap is the authoritative source of truth for project state.
 - **Never test implementation details of lower layers from higher-layer tests.** Test M1
   in `test_survival_*.py`. Test M4 in `test_orchestrator.py`. Don't reach across layers.
 - Run full suite before committing: `python -m pytest` from `project-genesis/`.
-  Currently: **906 tests, all passing.**
+  Currently: **1,416 tests passing, 24 skipped.**
 
 ---
-
-> ## ⚠️ PROJECT PIVOTED — READ `PROJECT_BOARD.md` FIRST
->
-> This document describes **v1**, the symbolic architecture. v1 measurably
-> plateaued: 89 relations, 162 concepts, 2-hop maximum reasoning chains, and six
-> subsystems (goals, values, inference programs, contradictions, belief
-> revision, source trust) that never produced a single row outside of tests.
->
-> **Root cause:** open-domain relation extraction was implemented with 30
-> regexes emitting sentence fragments, so every faculty above it computed over a
-> graph with no structure in it.
->
-> v2 is being built in parallel using modern ML (local LLM extraction,
-> embeddings, prediction-error-driven motivation, learned retrieval). v1 is
-> retained as reference and comparison baseline. See `PROJECT_BOARD.md`,
-> `docs/v2/`.
->
-> **Two rules below are formally REVERSED for v2** — see the Ledger in
-> `PROJECT_BOARD.md`.
 
 ## What Not To Do
 
@@ -212,7 +219,7 @@ duplication; the roadmap is the authoritative source of truth for project state.
   a linguistic organ (extraction, reflection, phrasing); all accumulated state
   stays in Genesis's own memory with provenance. The individuality claim moves
   to memory + retrieval + world model, where it is **measurable** (see
-  `docs/v2/EVALUATION.md`, criterion C1).
+  `../docs/v2/EVALUATION.md`, criterion C1).
 - ~~Don't benchmark against GPT/Claude/etc.~~ **REVERSED for v2.** Not as a
   capability race — but v2 must beat explicit null models (a RAG chatbot with a
   scheduler; a random reading scheduler; verbalized LLM confidence) or it has

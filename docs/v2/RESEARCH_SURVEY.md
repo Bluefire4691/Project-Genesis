@@ -126,7 +126,9 @@ status)` instead of a constant from a table.
 
 ## 7. Local model landscape
 
-See `INFRASTRUCTURE.md` for the AMD-specific plan. Summary: Qwen3-8B class at
+See `ARCHITECTURE_V2.md` §1–§2 for the hardware and backend plan — there is
+no `INFRASTRUCTURE.md`; it was folded into those sections and this reference
+was left behind. Summary: Qwen3-8B class at
 Q4_K_M for reasoning, Qwen3-Embedding-0.6B for vectors, both comfortably within
 16GB VRAM.
 

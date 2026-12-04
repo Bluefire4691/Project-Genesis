@@ -1,3 +1,19 @@
+> ## ⚠️ Describes **v1**, which has measurably plateaued
+>
+> A dated audit snapshot (2026-06-05), not current status. Its figures -- 906 tests among them -- were true when written and are preserved rather than rewritten; v1 now has 1,416 tests.
+>
+> v1 reached 89 relations over 162 concepts with a 2-hop maximum reasoning
+> chain, and six subsystems (goals, values, inference programs,
+> contradictions, belief revision, source trust) never produced a row
+> outside of tests. The root cause was open-domain relation extraction
+> implemented as 30 regexes emitting sentence fragments, so every faculty
+> above it computed over a graph with no structure in it.
+>
+> **Current plan: [`../../PROJECT_BOARD.md`](../../PROJECT_BOARD.md). v2
+> design record: [`../../docs/v2/`](../../docs/v2/).**
+
+---
+
 # STATE OF PROJECT — Genesis Technical Audit
 
 **Date:** 2026-06-05

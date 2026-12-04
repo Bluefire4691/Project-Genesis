@@ -1,3 +1,10 @@
+> **Historical design record.** Written before implementation, before the v2 pivot. Kept
+> because the reasoning is still the reasoning; read
+> [`../../PROJECT_BOARD.md`](../../PROJECT_BOARD.md) for what is actually
+> being built now.
+
+---
+
 # Genesis Seed Architecture
 ## Design Specification and Research Survey
 

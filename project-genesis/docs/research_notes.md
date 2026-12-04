@@ -1,3 +1,10 @@
+> **Historical design record.** Written May 2026, before the v2 pivot. Kept
+> because the primary-source review is still sound -- v2's survey of newer work is in [`../../docs/v2/RESEARCH_SURVEY.md`](../../docs/v2/RESEARCH_SURVEY.md); read
+> [`../../PROJECT_BOARD.md`](../../PROJECT_BOARD.md) for what is actually
+> being built now.
+
+---
+
 # Research Notes — Foundational Works
 ## Project Genesis | May 2026
 

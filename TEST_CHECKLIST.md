@@ -1,4 +1,22 @@
-# Genesis — First Test Session Checklist
+> ## ⚠️ This is the **v1** checklist, and it is no longer the current task
+>
+> It exercises the v1 GUI and the subsystems built on top of the symbolic
+> graph. v1 has measurably plateaued, so running this will not tell you
+> anything new: the goals, values and decision faculties below are correct
+> algorithms computing over a graph with 89 relations and 2-hop maximum
+> chains. Several items here will read as *working* while producing nothing
+> — that is exactly v1's failure mode, not a passing test.
+>
+> **The current task is `RUN_FIRST_TEST.md`** — board item 0.3, the
+> falsification test that decides whether v1's upper layers get salvaged or
+> rewritten.
+>
+> Kept because v1 is retained as the comparison baseline and these launchers
+> still work. Use it to confirm v1 still runs, not to judge progress.
+
+---
+
+# Genesis — First Test Session Checklist *(v1, reference only)*
 
 Run `update_genesis.bat`, then `setup_dependencies.bat` (once), then
 `launch_genesis.bat`.
