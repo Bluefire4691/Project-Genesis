@@ -517,3 +517,136 @@ def test_extracted_triples_are_accepted_by_the_relation_graph(tmp_path):
     inferred = {(i["subject"], i["object"]) for i in engine.top_inferences(limit=50)}
     assert ("wolves", "overgrazing") in inferred      # 2-hop, never stated
     conn.close()
+
+
+# ======================================================================
+# Diagnostics honesty
+#
+# A broken run and a genuine negative result produce the same column of
+# zeros. These tests pin every route to an untestable zero that a review
+# found, because each one previously let the harness print a confident
+# verdict over a run that never happened.
+# ======================================================================
+
+def test_skipped_documents_are_counted():
+    """A latched-unreachable server used to increment NOTHING, so the
+    failure rate was computed over only the documents still being tried."""
+    proc = _proc('{"triples": []}')
+    for i in range(10):
+        if i == 3:
+            proc._unreachable = True
+            proc.last_error = "ConnectTimeout: server evicted the model"
+        proc.process(f"Document {i}. Wolves hunt deer in the park.")
+    d = proc.diagnostics()
+    assert d["calls"] == 3
+    assert d["skipped"] == 7
+    assert d["calls"] + d["skipped"] == 10, "every document is accounted for"
+
+
+@pytest.mark.parametrize("payload", [
+    '{"triples": null}',
+    '{}',
+    'I could not find any relations. {"note": "none found"}',
+    '{"triples": "oops"}',
+])
+def test_responses_without_triples_are_failures_not_empty_results(payload):
+    """`{"note": "none"}` parsed, yielded nothing, and recorded no failure --
+    indistinguishable from a model that read the text and found nothing."""
+    proc = _proc(payload)
+    proc.process("Wolves hunt deer in the park.")
+    d = proc.diagnostics()
+    assert d["failures"] == 1
+    assert d["no_triples_key"] == 1
+
+
+def test_a_genuinely_empty_extraction_is_not_a_failure():
+    """The counterpart: `{"triples": []}` is a real, valid answer."""
+    proc = _proc('{"triples": []}')
+    proc.process("Wolves hunt deer in the park.")
+    d = proc.diagnostics()
+    assert d["failures"] == 0 and d["no_triples_key"] == 0
+
+
+def test_the_cap_keeps_the_highest_confidence_relations():
+    """Truncation took model order, so the 12 best of 20 could be dropped."""
+    import json
+    triples = [{"subject": f"concept {i}", "relation": "CAUSES",
+                "object": f"result {i}", "confidence": round(0.10 + i * 0.04, 2)}
+               for i in range(20)]
+    proc = _proc(json.dumps({"triples": triples}))
+    kept = [r["confidence"]
+            for r in proc.process("Wolves hunt deer.").extracted["relations"]]
+    assert len(kept) == MAX_RELATIONS
+    assert kept == sorted(kept, reverse=True)
+    assert min(kept) > 0.5, "the low-confidence tail was dropped, not the head"
+    assert proc.diagnostics()["dropped_relations"] == 20 - MAX_RELATIONS
+
+
+def test_schema_does_not_ask_for_more_than_can_be_kept():
+    from processors.llm_text import _JSON_SCHEMA
+    assert _JSON_SCHEMA["properties"]["triples"]["maxItems"] == MAX_RELATIONS
+
+
+def test_kept_confidences_are_recorded_for_the_histogram():
+    """Every reach metric is confidence-gated and only this arm's
+    confidences are model-supplied, so the distribution has to be visible."""
+    proc = _proc('{"triples":[{"subject":"wolves","relation":"CAUSES",'
+                 '"object":"deer fear","confidence":0.42}]}')
+    proc.process("Wolves hunt deer.")
+    assert proc.diagnostics()["confidences"] == [0.42]
+
+
+def test_truncated_input_characters_are_aggregated():
+    proc = _proc('{"triples": []}')
+    long_doc = "Wolves hunt deer in the park. " * 400
+    proc.process(long_doc)
+    assert proc.diagnostics()["truncated_chars"] > 0
+
+
+def test_an_injected_transport_suppresses_network_discovery(monkeypatch):
+    """GENESIS_LLM_URL leaked into tests that had stubbed the transport."""
+    monkeypatch.setenv("GENESIS_LLM_URL", "http://elsewhere.invalid:9/v1/chat/completions")
+    proc = LLMTextProcessor(transport=lambda s, u: '{"triples": []}')
+    assert "elsewhere.invalid" not in proc.diagnostics()["endpoint"]
+
+
+# ======================================================================
+# Model selection
+# ======================================================================
+
+@pytest.mark.parametrize("ids,expected", [
+    (["nomic-embed-text:latest", "qwen3:8b"], "qwen3:8b"),
+    (["bge-large", "mistral-7b-instruct"], "mistral-7b-instruct"),
+    (["all-minilm", "nomic-embed-text"], "all-minilm"),
+    (["some-unknown-model"], "some-unknown-model"),
+])
+def test_embedding_models_are_not_chosen_for_chat(ids, expected):
+    """Ollama commonly lists an embedder first; entries[0] yielded 400s
+    under a plausible-looking model name, the hardest failure to read."""
+    from processors.llm_text import _pick_chat_model
+    assert _pick_chat_model(ids) == expected
+
+
+# ======================================================================
+# Canonicalisation false rejections
+#
+# Measured at 11/48 (23%) on noun phrases that are plainly concepts.
+# ======================================================================
+
+@pytest.mark.parametrize("phrase", [
+    "supply and demand", "cause and effect", "trial and error",   # coordination
+    "free will", "military might", "human being", "the means",    # homographs
+    "infrared", "watershed", "milkweed",                          # -ed nouns
+    "body part",                                                  # noun, not adj
+])
+def test_real_concepts_survive_canonicalisation(phrase):
+    assert canonicalize_entity(phrase), f"{phrase!r} is a concept, not a fragment"
+
+
+@pytest.mark.parametrize("phrase", [
+    "will hunt the deer", "being eaten", "can be", "may include",
+    "using smell", "symbol that represents", "responsible for",
+    "commonly used", "wolves and deer and elk",
+])
+def test_fragments_are_still_rejected(phrase):
+    assert canonicalize_entity(phrase) == "", f"{phrase!r} leaked through"

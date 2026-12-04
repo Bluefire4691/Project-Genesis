@@ -226,8 +226,20 @@ _VERB_TAIL = frozenset({
 # so they are rejected explicitly rather than repaired into a pseudo-concept.
 _ADJ_HEADS = frozenset({
     "responsible", "dependent", "capable", "similar", "due", "prone",
-    "subject", "part", "full", "aware", "typical", "characteristic",
+    "subject", "full", "aware", "typical",
     "able", "unable", "likely", "unlikely", "common", "important",
+})
+# "part" and "characteristic" were here and are ordinary nouns -- they cost
+# "body part", "engine part", "a characteristic of". The predicate-adjective
+# rule is for words that CANNOT head a noun phrase; these can.
+
+# Words that are clause markers or verbs in verb position but perfectly good
+# noun heads in final position: "free will", "military might", "human being",
+# "the means". Judging them positionally recovers all of these without
+# admitting "will hunt" or "being eaten" -- English noun phrases are
+# head-final, so a token in last position is the head.
+_NOMINAL_WHEN_HEAD = frozenset({
+    "will", "might", "can", "may", "being", "means", "use", "lead", "set",
 })
 
 # Words ending in "-ed" that really are nouns/adjectives, exempted from the
@@ -237,7 +249,29 @@ _ED_ALLOW = frozenset({
     "bed", "need", "reed", "deed", "creed", "tweed", "hundred", "sacred",
     "thread", "spread", "bread", "dead", "head", "lead", "read", "red",
     "wed", "fed", "bled", "sled", "shred",
+    "infrared", "watershed", "moped", "hybrid",
 })
+
+# A whitelist of whole words cannot cover a productive language: "milkweed",
+# "watershed" and "cowshed" are all compounds of entries already in the list.
+# Matching the TAIL as well turns 30 entries into an open class.
+_ED_ALLOW_SUFFIX = tuple(sorted(
+    (w for w in _ED_ALLOW if len(w) >= 3), key=len, reverse=True))
+
+
+def _is_known_noun(word: str) -> bool:
+    """True when WordNet knows `word` as a noun.
+
+    An exemption path only: a hit prevents a heuristic rejection, a miss
+    changes nothing. WordNet is optional at runtime and import failure must
+    not break extraction, so this degrades to False -- the behaviour before
+    this existed.
+    """
+    try:
+        from nltk.corpus import wordnet
+        return bool(wordnet.synsets(word, pos="n"))
+    except Exception:
+        return False
 
 
 def canonicalize_entity(raw: Any) -> str:
@@ -287,14 +321,31 @@ def canonicalize_entity(raw: Any) -> str:
     # ── Rejection rules ───────────────────────────────────────────────
     if len(words) > MAX_ENTITY_WORDS:
         return ""                                   # a clause, not a name
-    if any(w in _CLAUSE_MARKERS for w in words):
-        return ""                                   # crosses a clause boundary
-    if any(w in _VERB_TAIL for w in words):
-        return ""                                   # verb phrase, either end
     last = words[-1]
+
+    # The clause/verb checks run on every token EXCEPT a head-final homograph.
+    # "free will" and "human being" are names; "will hunt" and "being eaten"
+    # are not, and the difference is position, not vocabulary.
+    body = [w for i, w in enumerate(words)
+            if not (i == len(words) - 1 and w in _NOMINAL_WHEN_HEAD)]
+
+    # "and"/"or" coordinating exactly two heads is a compound name -- "supply
+    # and demand", "cause and effect", "trial and error". Across more than
+    # that it is a clause. Rejecting them outright cost every such concept.
+    coordinated = len(words) == 3 and words[1] in ("and", "or")
+    if coordinated:
+        body = [w for w in body if w not in ("and", "or")]
+
+    if any(w in _CLAUSE_MARKERS for w in body):
+        return ""                                   # crosses a clause boundary
+    if any(w in _VERB_TAIL for w in body):
+        return ""                                   # verb phrase, either end
     if last in _ADJ_HEADS:
         return ""                                   # predicate adjective
-    if last.endswith("ed") and len(last) >= 5 and last not in _ED_ALLOW:
+    if (last.endswith("ed") and len(last) >= 5
+            and last not in _ED_ALLOW
+            and not last.endswith(_ED_ALLOW_SUFFIX)
+            and not _is_known_noun(last)):
         return ""                                   # participle tail
     if not any(c.isalpha() for c in "".join(words)):
         return ""                                   # pure numerals / junk
@@ -398,7 +449,10 @@ _JSON_SCHEMA = {
                 },
                 "required": ["subject", "relation", "object", "confidence"],
             },
-            "maxItems": 20,
+            # Matched to the ingestion cap, derived not duplicated. At 20 the
+            # model was asked for more than could ever be kept, and 60% of a
+            # full response was discarded after the fact.
+            "maxItems": MAX_RELATIONS,
         }
     },
     "required": ["triples"],
@@ -501,11 +555,37 @@ def discover_model(url: str, timeout: float = 5.0) -> str | None:
         models_url = url.replace("/chat/completions", "/models")
         data = requests.get(models_url, timeout=timeout).json()
         entries = data.get("data") or []
-        if entries:
-            return entries[0].get("id") or None
+        ids = [e.get("id") for e in entries if isinstance(e, dict) and e.get("id")]
+        if ids:
+            return _pick_chat_model(ids)
     except Exception:
         pass
     return None
+
+
+# Models that cannot answer a chat completion. Ollama commonly lists an
+# embedding model first, so taking entries[0] yielded 400s under a
+# plausible-looking name -- the hardest kind of failure to read in a report.
+_NOT_CHAT = ("embed", "embedding", "rerank", "reranker", "bge-", "gte-",
+             "e5-", "clip", "whisper", "stable-diffusion", "sd-", "tts",
+             "moderation", "guard")
+
+# Families known to serve chat. Preferred when present; never required,
+# because an unknown good model must still be usable.
+_CHAT_FAMILIES = ("qwen", "llama", "mistral", "mixtral", "gemma", "phi",
+                  "deepseek", "yi", "command", "hermes", "olmo", "granite",
+                  "smollm", "instruct", "chat")
+
+
+def _pick_chat_model(ids: list[str]) -> str | None:
+    """Choose the entry most likely to answer /chat/completions."""
+    usable = [i for i in ids if not any(n in i.lower() for n in _NOT_CHAT)]
+    if not usable:
+        usable = ids           # nothing looks like chat; try anyway
+    for candidate in usable:
+        if any(f in candidate.lower() for f in _CHAT_FAMILIES):
+            return candidate
+    return usable[0]
 
 
 def describe_endpoint(url: str) -> str:
@@ -567,8 +647,13 @@ class LLMTextProcessor(BaseProcessor):
         # An explicit url always wins; otherwise discover whichever local
         # server is actually running, so no environment variable is needed.
         # Offline never probes the network.
+        # An injected transport means no network is involved at all, so
+        # probing for one is both wasted time (three GETs at 2s) and a
+        # correctness bug: GENESIS_LLM_URL and .llm_endpoint leaked into
+        # unit tests that had explicitly stubbed the transport out.
         self._url = (_normalise_endpoint(url) if url
-                     else (_DEFAULT_URL if self.offline
+                     else (_DEFAULT_URL
+                           if (self.offline or transport is not None)
                            else (discover_endpoint() or _DEFAULT_URL)))
 
         # Ask the server what it serves. Ollama 404s on a wrong model name;
@@ -595,14 +680,29 @@ class LLMTextProcessor(BaseProcessor):
         # doesn't pay the timeout 30 times.
         self._unreachable = False
 
+        # Remembered across calls so a server that rejects json_schema costs
+        # one extra round trip per RUN rather than per document.
+        self._schema_downgraded = False
+
         # Diagnostics — read by the falsification harness.
+        #
+        # These are not telemetry. A run whose transport died produces the
+        # same column of zeros as a genuine negative result, so the harness
+        # decides whether a verdict is admissible by reading these. Anything
+        # that can turn into "no relations" MUST be counted here, or it
+        # becomes an unfalsifiable finding.
         self.calls = 0
         self.failures = 0
+        self.skipped = 0            # documents never attempted (offline/latched)
         self.triples_seen = 0
         self.triples_kept = 0
         self.rejected_entity = 0
         self.rejected_relation = 0
+        self.no_triples_key = 0     # parseable JSON with no `triples` field
         self.truncated_outputs = 0
+        self.truncated_chars = 0    # input characters never shown to the model
+        self.dropped_relations = 0  # proposed above MAX_RELATIONS, discarded
+        self.confidences: list[float] = []   # every kept edge, for the histogram
         self.last_error: str = ""
 
     # ------------------------------------------------------------------
@@ -626,7 +726,13 @@ class LLMTextProcessor(BaseProcessor):
         models_url = self._url.replace("/chat/completions", "/models")
         try:
             resp = requests.get(models_url, timeout=3)
-            return resp.status_code < 500
+            # `< 500` counted a 404 as available, so a server with no
+            # /v1/models route read as ready and then failed every call.
+            # Require a success AND a non-empty model list.
+            if resp.status_code >= 400:
+                self.last_error = f"HTTP {resp.status_code} from {models_url}"
+                return False
+            return bool((resp.json() or {}).get("data"))
         except Exception as exc:
             self._log("llm_text.probe", exc)
             return False
@@ -665,9 +771,19 @@ class LLMTextProcessor(BaseProcessor):
 
         prompt_text, truncated_chars = _truncate(text, MAX_INPUT_CHARS)
 
+        if truncated_chars:
+            self.truncated_chars += truncated_chars
+
         if not prompt_text.strip():
             degraded = False           # empty input is not a failure
         elif self.offline or self._unreachable:
+            # This branch used to increment NOTHING. A server that died
+            # mid-run latched `_unreachable`, every later document took this
+            # path, and the harness computed its failure rate over only the
+            # documents actually attempted -- so 19 of 30 documents could
+            # contribute nothing while the run still reported a 9% failure
+            # rate and printed a confident verdict.
+            self.skipped += 1
             degraded = True
             error = "offline" if self.offline else f"unreachable: {self.last_error}"
         else:
@@ -677,9 +793,21 @@ class LLMTextProcessor(BaseProcessor):
             else:
                 relations = self._parse_triples(raw)
 
+        # Importance is computed from the UNCAPPED count, as TextProcessor
+        # does, so the "same formulas" claim actually holds.
+        relation_count = len(relations)
+
         truncated_relations = max(0, len(relations) - MAX_RELATIONS)
         if truncated_relations:
             self.truncated_outputs += 1
+            self.dropped_relations += truncated_relations
+        # Truncation took MODEL order, which discarded the highest-confidence
+        # edges whenever the model happened to emit them last. Sort first, so
+        # the cap keeps the best 8 rather than the first 8. Stable sort, so
+        # equal confidences keep model order.
+        if truncated_relations:
+            relations = sorted(
+                relations, key=lambda r: r.get("confidence", 0.0), reverse=True)
         relations = relations[:MAX_RELATIONS]
 
         causal_markers = sorted({r["relation"] for r in relations})
@@ -687,7 +815,7 @@ class LLMTextProcessor(BaseProcessor):
         # ── Importance / confidence: same formulas as TextProcessor ──────
         importance = min(1.0,
             len(keywords) * 0.04
-            + len(relations) * 0.18
+            + relation_count * 0.18
             + len(entities) * 0.04
             + (0.08 if sentiment != "neutral" else 0.0)
             + (0.05 if claim_type != "fact" else 0.0)
@@ -790,7 +918,23 @@ class LLMTextProcessor(BaseProcessor):
             },
         }
 
-        for attempt in (0, 1):
+        # The two recovery paths below used to share a single `attempt == 0`
+        # budget, so whichever fired first consumed it. Ollama under a wrong
+        # model name, on a build that also rejects json_schema, therefore
+        # failed 100% of calls -- recoverably. Each reason now gets its own
+        # one-shot flag, and the loop runs while either can still fire.
+        # `_schema_downgraded` persists on the instance so a run pays the
+        # extra round trip once rather than per document.
+        tried_rediscover = False
+        attempt = 0
+        while True:
+            attempt += 1
+            if attempt > 4:                 # 1 initial + 3 recoveries, max
+                self.failures += 1
+                self.last_error = self.last_error or "retry budget exhausted"
+                return None, self.last_error
+            if self._schema_downgraded:
+                payload["response_format"] = {"type": "json_object"}
             try:
                 resp = requests.post(self._url, json=payload, timeout=self._timeout)
             except Exception as exc:
@@ -806,7 +950,9 @@ class LLMTextProcessor(BaseProcessor):
                 # A 404 naming the model means the server requires an exact
                 # name (Ollama does; llama-server does not). Re-discover once
                 # and retry rather than failing every call in the run.
-                if attempt == 0 and resp.status_code == 404 and "model" in body.lower():
+                if (not tried_rediscover and resp.status_code == 404
+                        and "model" in body.lower()):
+                    tried_rediscover = True
                     found = discover_model(self._url)
                     if found and found != self._model:
                         self._model = found
@@ -814,8 +960,8 @@ class LLMTextProcessor(BaseProcessor):
                         continue
                 # A build that rejects json_schema still honours json_object;
                 # retry once in the looser mode before giving up.
-                if attempt == 0 and resp.status_code < 500:
-                    payload["response_format"] = {"type": "json_object"}
+                if not self._schema_downgraded and resp.status_code < 500:
+                    self._schema_downgraded = True
                     continue
                 self.failures += 1
                 self.last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
@@ -861,7 +1007,27 @@ class LLMTextProcessor(BaseProcessor):
                 items = [payload]
         else:
             items = payload
+
+        # A silent `return []` here was the widest hole in the harness. A
+        # model that ignored the JSON instruction and wrote prose containing
+        # any parseable {...} span -- `{"note": "none found"}` -- produced
+        # zero triples, zero failures, and a confident "H1 NOT SUPPORTED".
+        # `{}` and `{"triples": null}` did the same. A response with no
+        # triples field is a FAILED call, not an empty result.
+        if items is None:
+            self.failures += 1
+            self.no_triples_key += 1
+            self.last_error = (
+                "model response had no `triples` field: "
+                f"{str(payload)[:120]}")
+            self._log("llm_text.schema", ValueError(self.last_error))
+            return []
         if not isinstance(items, list):
+            self.failures += 1
+            self.no_triples_key += 1
+            self.last_error = (
+                f"`triples` was {type(items).__name__}, not a list")
+            self._log("llm_text.schema", ValueError(self.last_error))
             return []
 
         seen: set[tuple[str, str, str]] = set()
@@ -888,12 +1054,19 @@ class LLMTextProcessor(BaseProcessor):
                 continue
             seen.add(key)
 
+            confidence = _clamp_confidence(item.get("confidence"))
             out.append({
                 "subject":    subject,
                 "relation":   rel,
                 "object":     obj,
-                "confidence": _clamp_confidence(item.get("confidence")),
+                "confidence": confidence,
             })
+            # Recorded because every downstream reach metric is
+            # confidence-gated, and only this arm's confidences are
+            # model-supplied. A well-calibrated model that hedges scores
+            # reach 0 on a perfect graph; the harness needs to be able to
+            # see that rather than call it a negative result.
+            self.confidences.append(confidence)
             self.triples_kept += 1
             self._remember(subject)
             self._remember(obj)
@@ -934,11 +1107,16 @@ class LLMTextProcessor(BaseProcessor):
         return {
             "calls":              self.calls,
             "failures":           self.failures,
+            "skipped":            self.skipped,
             "triples_seen":       self.triples_seen,
             "triples_kept":       self.triples_kept,
             "rejected_entity":    self.rejected_entity,
             "rejected_relation":  self.rejected_relation,
+            "no_triples_key":     self.no_triples_key,
             "truncated_outputs":  self.truncated_outputs,
+            "truncated_chars":    self.truncated_chars,
+            "dropped_relations":  self.dropped_relations,
+            "confidences":        list(self.confidences),
             "glossary":           self.use_glossary,
             "glossary_names":     len(self._glossary),
             "unreachable":        self._unreachable,
