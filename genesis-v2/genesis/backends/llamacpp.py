@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Iterator, Sequence
 
 import numpy as np
@@ -35,6 +36,47 @@ _DEFAULT_RERANK_URL = os.environ.get("GENESIS_RERANK_URL", "http://127.0.0.1:808
 
 _TIMEOUT = float(os.environ.get("GENESIS_HTTP_TIMEOUT", "300"))
 
+# Error-body signatures. These are matched as PHRASES, not substrings.
+#
+# The previous test was `"oom" in body or "alloc" in body` on a lowercased
+# body, which classified a 404 reading "no handler for /v1/rerank in this
+# room" as OutOfMemory (r-OOM), and a 503 "model is loading, dealloc pending"
+# likewise (de-ALLOC-ated). A caller whose OOM path is "retry with a smaller
+# batch" then retried forever against a routing fault or a server that was
+# merely still starting up.
+_OOM_SIGNATURES = (
+    "out of memory", "ggml_backend_alloc", "failed to allocate",
+    "cudamalloc", "hipmalloc", "insufficient memory", "bad_alloc",
+)
+_OOM_WORD = re.compile(r"\boom\b")
+
+_CONTEXT_SIGNATURES = (
+    "context", "n_ctx", "kv cache", "too many tokens",
+)
+_CONTEXT_QUALIFIERS = (
+    "exceed", "too long", "too large", "too small", "shift", "full",
+    "overflow",
+)
+
+
+def _classify(url: str, status: int, raw_body: str):
+    """Map an HTTP error body to the right BackendError subclass.
+
+    One implementation, used by both the buffered and the streaming path.
+    The streaming path used to wrap everything in `BackendUnavailable`, so
+    the same 500 body gave OutOfMemory through `_post` and
+    BackendUnavailable through `generate_stream` — meaning a caller's
+    "retry smaller" fallback silently never fired when streaming.
+    """
+    body = (raw_body or "")[:500]
+    low = body.lower()
+    if any(sig in low for sig in _CONTEXT_SIGNATURES) and \
+            any(q in low for q in _CONTEXT_QUALIFIERS):
+        return ContextOverflow(requested=-1, limit=-1)
+    if any(sig in low for sig in _OOM_SIGNATURES) or _OOM_WORD.search(low):
+        return OutOfMemory(body)
+    return BackendUnavailable(f"{url} returned {status}: {body}")
+
 
 def _post(url: str, payload: dict, timeout: float = _TIMEOUT) -> dict:
     """POST JSON, translating every transport/server failure into a
@@ -50,17 +92,20 @@ def _post(url: str, payload: dict, timeout: float = _TIMEOUT) -> dict:
         raise BackendUnavailable(f"cannot reach {url}: {exc}") from exc
 
     if resp.status_code >= 400:
-        body = (resp.text or "")[:500].lower()
-        if "context" in body and ("exceed" in body or "too long" in body):
-            raise ContextOverflow(requested=-1, limit=-1)
-        if "out of memory" in body or "oom" in body or "alloc" in body:
-            raise OutOfMemory(body)
-        raise BackendUnavailable(f"{url} returned {resp.status_code}: {body}")
+        raise _classify(url, resp.status_code, resp.text or "")
 
     try:
-        return resp.json()
+        data = resp.json()
     except Exception as exc:
         raise BackendUnavailable(f"{url} returned non-JSON: {exc}") from exc
+    # Callers do `data.get(...)`, so a JSON array or string from a proxy or
+    # an error page raised AttributeError straight through the boundary that
+    # base.py promises nothing vendor-specific escapes from.
+    if not isinstance(data, dict):
+        raise BackendUnavailable(
+            f"{url} returned JSON {type(data).__name__}, expected an object: "
+            f"{str(data)[:200]}")
+    return data
 
 
 def _get(url: str, timeout: float = 10.0) -> dict:
@@ -70,10 +115,21 @@ def _get(url: str, timeout: float = 10.0) -> dict:
         raise BackendUnavailable("requests is not installed") from exc
     try:
         resp = requests.get(url, timeout=timeout)
-        resp.raise_for_status()
-        return resp.json()
     except Exception as exc:
         raise BackendUnavailable(f"cannot reach {url}: {exc}") from exc
+    if resp.status_code >= 400:
+        raise _classify(url, resp.status_code, resp.text or "")
+    try:
+        data = resp.json()
+    except Exception as exc:
+        raise BackendUnavailable(f"{url} returned non-JSON: {exc}") from exc
+    # Same reason as _post: `props.get(...)` on a JSON array raised
+    # AttributeError through the boundary.
+    if not isinstance(data, dict):
+        raise BackendUnavailable(
+            f"{url} returned JSON {type(data).__name__}, expected an object: "
+            f"{str(data)[:200]}")
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -136,31 +192,44 @@ class LlamaCppLLM(LLMBackend):
             import requests
         except ImportError as exc:                   # pragma: no cover
             raise BackendUnavailable("requests is not installed") from exc
+        url = f"{self._base}/v1/chat/completions"
         try:
             resp = requests.post(
-                f"{self._base}/v1/chat/completions",
-                json=self._payload(messages, params, stream=True),
+                url, json=self._payload(messages, params, stream=True),
                 timeout=self._timeout, stream=True)
-            resp.raise_for_status()
         except Exception as exc:
-            raise BackendUnavailable(f"stream failed: {exc}") from exc
+            raise BackendUnavailable(f"cannot reach {url}: {exc}") from exc
 
-        for raw in resp.iter_lines():
-            if not raw:
-                continue
-            line = raw.decode("utf-8", "replace")
-            if not line.startswith("data: "):
-                continue
-            body = line[6:]
-            if body.strip() == "[DONE]":
-                return
-            try:
-                delta = json.loads(body)["choices"][0].get("delta", {})
-            except Exception:
-                continue
-            piece = delta.get("content")
-            if piece:
-                yield piece
+        # `raise_for_status()` inside a blanket `except Exception ->
+        # BackendUnavailable` meant OOM and context overflow never surfaced
+        # as OutOfMemory/ContextOverflow on this path, so a caller's "retry
+        # smaller" fallback silently never fired when streaming. Route the
+        # body through the same classifier the buffered path uses.
+        if resp.status_code >= 400:
+            with resp:
+                raise _classify(url, resp.status_code, resp.text or "")
+
+        # `resp` was never closed -- not after full consumption, and
+        # certainly not if the caller abandoned the generator part-way, which
+        # leaks the connection and can wedge a single-slot llama-server.
+        # `with` covers the early `return`, an exception, and GeneratorExit.
+        with resp:
+            for raw in resp.iter_lines():
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", "replace")
+                if not line.startswith("data: "):
+                    continue
+                body = line[6:]
+                if body.strip() == "[DONE]":
+                    return
+                try:
+                    delta = json.loads(body)["choices"][0].get("delta", {})
+                except Exception:
+                    continue
+                piece = delta.get("content")
+                if piece:
+                    yield piece
 
     def tokenize(self, text: str) -> list[int]:
         data = _post(f"{self._base}/tokenize", {"content": text},
@@ -248,7 +317,20 @@ class LlamaCppEmbedding(EmbeddingBackend):
 
         # L2-normalize here so every consumer can assume cosine == dot.
         norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-        np.maximum(norms, 1e-12, out=norms)
+
+        # A zero row cannot be normalized, and clamping the divisor left it
+        # all-zero while the docstring still promised a unit vector. A
+        # consumer told "cosine == dot" then scores 0.0 against everything,
+        # and an ANN index that assumes unit norm is quietly corrupted --
+        # with no error anywhere. Refuse instead: a server returning a zero
+        # embedding is broken, and that is worth knowing at the call site.
+        degenerate = np.flatnonzero(norms.ravel() <= 1e-12)
+        if degenerate.size:
+            raise BackendUnavailable(
+                f"embedding server returned {degenerate.size} zero vector(s) "
+                f"at index {degenerate[:5].tolist()}; these cannot be "
+                f"normalized and would score 0.0 against every query")
+
         return (vecs / norms).astype(np.float32)
 
 
@@ -287,7 +369,17 @@ class LlamaCppReranker(RerankBackend):
             results = data.get("results", data.get("data", []))
             scores = [0.0] * len(docs)
             for r in results:
-                scores[int(r["index"])] = float(r["relevance_score"])
+                idx = int(r["index"])
+                # Python accepts a negative index as "from the end", so a
+                # server sending index=-1 wrote its score onto the LAST
+                # document. With index=-1 score=0.99 and index=0 score=0.1,
+                # a two-document rerank came back [0.1, 0.99] -- the ranking
+                # inverted, silently, with no error raised.
+                if not 0 <= idx < len(docs):
+                    raise BackendUnavailable(
+                        f"rerank returned index {idx} for {len(docs)} "
+                        f"document(s); scores would be misaligned")
+                scores[idx] = float(r["relevance_score"])
             return scores
         except (KeyError, TypeError, ValueError, IndexError) as exc:
             raise BackendUnavailable(

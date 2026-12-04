@@ -5,10 +5,11 @@ These are layer 1 of the testing strategy: fast, deterministic, covering the
 orchestration logic and the portability invariants. They must stay runnable
 on a machine with no GPU and no llama-server.
 
-lint:allow-trust-join — this file deliberately constructs the forbidden
-source_trust/holder_authority pattern as a fixture, to prove the linter
-detects it. The marker is explicit and greppable by design: a genuine
-violation cannot be waved through merely by living in tests/.
+One test below deliberately constructs the trust-namespace join that
+`tools/lint_vendor_strings.py` forbids, as a fixture proving the linter
+detects it. Its escape marker is line-scoped and sits on that line: a
+marker here in the docstring used to disable the check for this entire
+file, so a genuine violation added anywhere in it was invisible.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -81,7 +83,24 @@ def test_health_returns_false_rather_than_raising():
 def test_token_counting_is_available_without_importing_a_tokenizer():
     llm = FakeLLM()
     assert llm.count_tokens("one two three") == 3
-    assert llm.count_tokens("") == 1                # never zero-length
+    # Empty text is ZERO tokens. The `or [0]` fallback made this 1, and this
+    # assertion used to enshrine that as "never zero-length" -- so
+    # count_tokens("") and count_tokens("!!! ???") both reported 1 and every
+    # budget built on them was off by one.
+    assert llm.count_tokens("") == 0
+    assert llm.count_tokens("!!! ???") == 0
+
+
+def test_the_fake_seed_distinguishes_zero_from_unset():
+    """`params.seed or 0` made seed=0 and seed=None identical, so a test
+    pinning seed=0 could not detect that the seed was being ignored."""
+    llm = FakeLLM()
+    prompt = [Message(role="user", content="generate something varied please")]
+    a = llm.generate(prompt, SamplingParams(seed=0, max_tokens=12))
+    b = llm.generate(prompt, SamplingParams(seed=7, max_tokens=12))
+    assert a != b, "different seeds must produce different output"
+    again = llm.generate(prompt, SamplingParams(seed=0, max_tokens=12))
+    assert a == again, "the same seed must be reproducible"
 
 
 def test_stream_defaults_to_single_yield():
@@ -282,6 +301,8 @@ def test_lint_catches_cross_namespace_trust_join(tmp_path):
     pkg = tmp_path / "genesis" / "memory"
     pkg.mkdir(parents=True)
     (pkg / "q.py").write_text(
+        # lint:allow-trust-join — the fixture IS the forbidden pattern; this
+        # test exists to prove the linter catches it.
         'SQL = "SELECT * FROM source_trust JOIN holder_authority USING(id)"\n')
     from tools.lint_vendor_strings import check          # noqa: PLC0415
     assert any("holder_authority" in p for p in check(tmp_path))
@@ -292,4 +313,262 @@ def test_lint_allows_vendor_strings_inside_backends(tmp_path):
     pkg.mkdir(parents=True)
     (pkg / "rocm_thing.py").write_text('RUNTIME = "rocm"\n')
     from tools.lint_vendor_strings import check          # noqa: PLC0415
+    assert check(tmp_path) == []
+
+
+# ======================================================================
+# Backend review findings
+#
+# Each test below pins a defect a review confirmed. Several assert the
+# BROKEN behaviour would have been caught, which is the point: these are
+# failure modes that produced plausible-looking wrong answers rather than
+# errors.
+# ======================================================================
+
+class _CachingServer:
+    """A server with a prompt cache: the first call pays prefill, later
+    calls do not. This is llama-server's actual behaviour, and it is what
+    made the decode benchmark reward the slower backend."""
+
+    def __init__(self, prefill_s: float, per_token_s: float):
+        self.prefill_s = prefill_s
+        self.per_token_s = per_token_s
+        self.warm = False
+
+    def count_tokens(self, text: str) -> int:
+        return max(1, len(text.split()))
+
+    def generate(self, messages, params):
+        import time as _t
+        _t.sleep((0.0 if self.warm else self.prefill_s)
+                 + params.max_tokens * self.per_token_s)
+        self.warm = True
+        return " ".join("tok" for _ in range(params.max_tokens))
+
+
+def test_decode_benchmark_ranks_the_faster_backend_first():
+    """`t_decode = max(t_total - t_prefill, 1e-6)` subtracted a cold call
+    from a warm one, so the clamp fired routinely and yielded n/1e-6: a
+    0.40s/0.35s backend scored 12,000,000 t/s against a real 60."""
+    from genesis.backends.probe import micro_benchmark
+    slow = micro_benchmark(_CachingServer(0.30, 0.004), "slow", decode_tokens=32)
+    fast = micro_benchmark(_CachingServer(0.02, 0.001), "fast", decode_tokens=32)
+    assert slow.ok and fast.ok
+    assert fast.decode_tps > slow.decode_tps
+    # And the figures are real, not clamp artifacts: ~250 and ~1000 t/s.
+    assert 150 < slow.decode_tps < 400
+    assert 600 < fast.decode_tps < 1600
+
+
+def test_an_unmeasurable_decode_is_refused_not_credited():
+    class StopsEarly(_CachingServer):
+        def generate(self, messages, params):
+            import time as _t
+            _t.sleep(0.01)
+            self.warm = True
+            return "done"            # ignores max_tokens entirely
+
+    from genesis.backends.probe import micro_benchmark
+    res = micro_benchmark(StopsEarly(0.1, 0.001), "early", decode_tokens=32)
+    assert res.ok is False
+    assert res.decode_tps == 0.0
+    assert "not measurable" in res.error
+
+
+@pytest.mark.parametrize("blob", [
+    "null", "[1, 2]", '"hello"', "123",
+    '{"version": 1, "fingerprint": "x", "hardware": {},'
+    ' "prefill_backend": 123, "benchmarks": "nope"}',
+])
+def test_a_corrupt_cache_degrades_to_no_cache(tmp_path, blob):
+    """`data.get(...)` on valid-but-non-object JSON raised AttributeError
+    straight out of probe(), taking startup down over a cache file."""
+    from genesis.backends.probe import load_cached, _CACHE_NAME
+    (tmp_path / _CACHE_NAME).write_text(blob)
+    assert load_cached("any-fingerprint", tmp_path) is None
+
+
+def test_a_transient_outage_does_not_poison_the_cache(tmp_path):
+    """An unmeasured result was cached and then served forever, so one
+    probe before the server was up pinned measured=False until force=True."""
+    from genesis.backends.base import BackendUnavailable
+    from genesis.backends.probe import probe, _CACHE_NAME
+
+    class Dead(_CachingServer):
+        def generate(self, messages, params):
+            raise BackendUnavailable("server not up yet")
+
+    first = probe({"rocm": Dead(0, 0)}, cache_dir=tmp_path)
+    assert first.measured is False
+    assert not (tmp_path / _CACHE_NAME).exists(), \
+        "a failed measurement must not be written down as if it succeeded"
+
+    second = probe({"rocm": _CachingServer(0.02, 0.001)}, cache_dir=tmp_path)
+    assert second.measured is True
+
+
+def test_a_nonzero_exit_is_a_failed_probe(monkeypatch):
+    """`_run` returned stdout+stderr whatever the exit code, so nvidia-smi
+    printing 'Failed to initialize NVML: Driver/library version mismatch'
+    read as a working CUDA runtime -- and preference_order put it first."""
+    import subprocess
+    from genesis.backends import probe as probe_mod
+
+    monkeypatch.setattr(probe_mod.shutil, "which", lambda name: "/usr/bin/" + name)
+
+    class Result:
+        returncode = 9
+        stdout = "Failed to initialize NVML: Driver/library version mismatch\n"
+        stderr = ""
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: Result())
+    assert probe_mod._run(["nvidia-smi"]) == ""
+
+
+def test_nvml_failure_text_does_not_register_a_cuda_runtime(monkeypatch):
+    import subprocess
+    from genesis.backends import probe as probe_mod
+
+    monkeypatch.setattr(probe_mod.shutil, "which",
+                        lambda name: "/usr/bin/nvidia-smi"
+                        if name == "nvidia-smi" else None)
+
+    class Result:
+        returncode = 0           # some drivers report the error and exit 0
+        stdout = "Failed to initialize NVML: Driver/library version mismatch\n"
+        stderr = ""
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: Result())
+    assert "cuda" not in probe_mod.detect_hardware().runtimes
+
+
+# ── Error classification ────────────────────────────────────────────────
+
+@pytest.mark.parametrize("status,body,expected", [
+    # The two misclassifications: substring "oom" and "alloc".
+    (404, "no handler for /v1/rerank in this room", "BackendUnavailable"),
+    (503, "model is loading, dealloc pending", "BackendUnavailable"),
+    # Genuine OOM must still classify.
+    (500, "ggml_backend_alloc_buffer: failed to allocate", "OutOfMemory"),
+    (500, "CUDA error: out of memory", "OutOfMemory"),
+    (500, "std::bad_alloc", "OutOfMemory"),
+    (500, "OOM while loading weights", "OutOfMemory"),
+    # Context overflow.
+    (400, "the request exceeds the available context size", "ContextOverflow"),
+    (400, "n_ctx is too small for this prompt", "ContextOverflow"),
+])
+def test_error_bodies_classify_by_phrase_not_substring(status, body, expected):
+    from genesis.backends.llamacpp import _classify
+    assert type(_classify("http://x", status, body)).__name__ == expected
+
+
+def test_health_returns_false_rather_than_raising():
+    """A server or proxy returning a JSON array made capabilities() raise
+    AttributeError, which passed straight through `except BackendError`."""
+    from genesis.backends.base import LLMBackend
+
+    class Broken(LLMBackend):
+        def generate(self, messages, params=None): return ""
+        def generate_stream(self, messages, params=None): yield ""
+        def tokenize(self, text): return []
+        def capabilities(self):
+            raise AttributeError("'list' object has no attribute 'get'")
+
+    assert Broken().health() is False
+
+
+# ── Silent data corruption ──────────────────────────────────────────────
+
+def test_a_zero_embedding_is_refused_not_returned_unnormalized():
+    """Clamping the divisor left a zero row all-zero while the docstring
+    promised a unit vector: it scores 0.0 against every query and corrupts
+    an ANN index that assumes unit norm, with no error anywhere."""
+    from genesis.backends.base import BackendUnavailable
+    from genesis.backends.llamacpp import LlamaCppEmbedding
+
+    emb = LlamaCppEmbedding()
+    payload = {"data": [{"index": 0, "embedding": [0.0, 0.0, 0.0]},
+                        {"index": 1, "embedding": [1.0, 0.0, 0.0]}]}
+    with mock.patch("genesis.backends.llamacpp._post", return_value=payload):
+        with pytest.raises(BackendUnavailable, match="zero vector"):
+            emb.embed(["empty", "fine"])
+
+
+def test_a_negative_rerank_index_is_rejected():
+    """Python reads -1 as 'from the end', so index=-1 wrote its score onto
+    the LAST document: index=-1/0.99 plus index=0/0.1 gave [0.1, 0.99],
+    inverting the ranking silently."""
+    from genesis.backends.base import BackendUnavailable
+    from genesis.backends.llamacpp import LlamaCppReranker
+
+    rr = LlamaCppReranker()
+    payload = {"results": [{"index": -1, "relevance_score": 0.99},
+                           {"index": 0, "relevance_score": 0.1}]}
+    with mock.patch("genesis.backends.llamacpp._post", return_value=payload):
+        with pytest.raises(BackendUnavailable, match="misaligned"):
+            rr.rerank("q", ["first", "second"])
+
+
+def test_non_object_json_does_not_escape_the_boundary():
+    """base.py promises nothing vendor-specific escapes; `data.get(...)` on
+    a JSON array raised AttributeError, which is neither translated nor
+    expected by any caller."""
+    from genesis.backends.base import BackendUnavailable
+    from genesis.backends import llamacpp
+
+    class Resp:
+        status_code = 200
+        text = "[1, 2]"
+        def json(self): return [1, 2]
+
+    with mock.patch.object(llamacpp, "requests", create=True):
+        import sys
+        fake = mock.MagicMock()
+        fake.post.return_value = Resp()
+        fake.get.return_value = Resp()
+        with mock.patch.dict(sys.modules, {"requests": fake}):
+            with pytest.raises(BackendUnavailable, match="expected an object"):
+                llamacpp._post("http://x", {})
+            with pytest.raises(BackendUnavailable, match="expected an object"):
+                llamacpp._get("http://x")
+
+
+# ── The linter guards itself ────────────────────────────────────────────
+
+def test_the_linter_is_clean_from_the_repository_root(tmp_path):
+    """`_vendor_allowed` matched a path prefix, so running the linter as
+    `python genesis-v2/tools/lint_vendor_strings.py .` prefixed every path
+    with `genesis-v2/`, matched nothing, and reported 44 false violations
+    including every backend file and the linter itself."""
+    from tools.lint_vendor_strings import check          # noqa: PLC0415
+    pkg_root = Path(__file__).resolve().parents[1]
+    assert check(pkg_root) == []
+    assert check(pkg_root.parent) == [], \
+        "the linter must give the same answer from the repository root"
+
+
+def test_the_trust_join_marker_is_line_scoped(tmp_path):
+    """One marker anywhere in a file used to disable the check for that
+    whole file forever, including violations added later."""
+    from tools.lint_vendor_strings import check          # noqa: PLC0415
+    pkg = tmp_path / "genesis" / "memory"
+    pkg.mkdir(parents=True)
+    (pkg / "q.py").write_text(
+        '"""lint:allow-trust-join in the docstring."""\n'
+        + "\n" * 40
+        # lint:allow-trust-join -- the fixture IS the pattern under test
+        + 'SQL = "SELECT * FROM source_trust JOIN holder_authority USING(id)"\n')
+    problems = check(tmp_path)
+    assert any("holder_authority" in p for p in problems), \
+        "a far-away marker must not excuse this line"
+
+
+def test_the_trust_join_marker_works_on_the_line_itself(tmp_path):
+    from tools.lint_vendor_strings import check          # noqa: PLC0415
+    pkg = tmp_path / "genesis" / "memory"
+    pkg.mkdir(parents=True)
+    (pkg / "q.py").write_text(
+        # lint:allow-trust-join -- the fixture IS the pattern under test
+        'SQL = "SELECT * FROM source_trust JOIN holder_authority USING(id)"'
+        '  # lint:allow-trust-join\n')
     assert check(tmp_path) == []

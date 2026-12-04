@@ -69,14 +69,24 @@ class FakeLLM(LLMBackend):
                 return canned
 
         params = params or SamplingParams()
-        rng = np.random.default_rng(_seed_of(prompt) ^ (params.seed or 0))
+        # `params.seed or 0` made seed=0 and seed=None indistinguishable, so
+        # a test pinning seed=0 got the same stream as one pinning nothing --
+        # and could not detect that the seed was being ignored.
+        seed = 0 if params.seed is None else params.seed
+        rng = np.random.default_rng(_seed_of(prompt) ^ seed)
         vocab = _tokens(prompt) or ["genesis"]
         n = max(1, min(params.max_tokens, 12))
         return " ".join(str(vocab[int(i)]) for i in rng.integers(0, len(vocab), n))
 
     def tokenize(self, text: str) -> list[int]:
-        # Deterministic and roughly word-shaped; good enough for budgeting tests.
-        return [_seed_of(t) % 50000 for t in _tokens(text)] or [0]
+        """Deterministic and roughly word-shaped; good enough for budgeting.
+
+        Returns an EMPTY list for text with no words, so `count_tokens("")`
+        is 0. It used to fall back to `[0]`, making `count_tokens("")` and
+        `count_tokens("!!! ???")` both 1 -- a budgeting off-by-one that a
+        test had enshrined as intended behaviour.
+        """
+        return [_seed_of(t) % 50000 for t in _tokens(text)]
 
     def capabilities(self) -> Capabilities:
         if self._fail is not None:
@@ -97,7 +107,12 @@ class FakeEmbedding(EmbeddingBackend):
     clustering and novelty logic can be tested without a model.
     """
 
-    def __init__(self, dim: int = 64, model_id: str = "fake-embed-v1"):
+    def __init__(self, dim: int = 256, model_id: str = "fake-embed-v1"):
+        # Default raised from 64. At 64 slots, hash collisions meant texts
+        # sharing a token were NOT closer than disjoint texts in 3.2% of
+        # randomized trials (2.0% at 128, 1.8% at 256), so retrieval tests
+        # built on the default would flake at a few percent -- the worst
+        # kind of test failure, the kind people learn to re-run.
         self._dim = dim
         self._model_id = model_id
 

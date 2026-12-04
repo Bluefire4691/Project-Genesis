@@ -121,6 +121,48 @@ _SINK_CEILING: dict[str, Taint] = {
 }
 
 
+# Sinks that are deliberately NOT privileged. Declaring them is what makes a
+# forgotten sink distinguishable from a considered one — `check()` raises on
+# anything in neither set, so adding a capability forces a decision about it
+# rather than defaulting to allow.
+UNPRIVILEGED_SINKS = frozenset({
+    "memory.write",         # storing a claim is always allowed; that is the point
+    "memory.read",
+    "retrieval.read",
+    "retrieval.query",
+    "reflection.write",     # tainted, retrievable, barred from the sinks above
+    "log.write",
+    "ui.display",
+})
+
+# The two tables are the same set by construction. Asserted at import rather
+# than trusted: they were in sync, but nothing made them stay that way, and a
+# sink listed as privileged with no ceiling would raise KeyError inside the
+# enforcement path.
+assert PRIVILEGED_SINKS == frozenset(_SINK_CEILING), (
+    "PRIVILEGED_SINKS and _SINK_CEILING disagree: "
+    f"{PRIVILEGED_SINKS ^ frozenset(_SINK_CEILING)}")
+assert not (PRIVILEGED_SINKS & UNPRIVILEGED_SINKS), (
+    "a sink cannot be both privileged and unprivileged: "
+    f"{PRIVILEGED_SINKS & UNPRIVILEGED_SINKS}")
+
+
+class UnknownSink(PermissionError):
+    """A sink name in neither the privileged nor the unprivileged set.
+
+    Fails CLOSED. The alternative — returning quietly — meant a typo at the
+    call site turned enforcement off at precisely the place that was asking
+    for it.
+    """
+
+    def __init__(self, sink: str):
+        self.sink = sink
+        super().__init__(
+            f"unknown sink {sink!r}: declare it in PRIVILEGED_SINKS with a "
+            f"ceiling, or in UNPRIVILEGED_SINKS if it needs no check. "
+            f"Refusing rather than assuming it is safe.")
+
+
 class TaintViolation(PermissionError):
     """Raised when tainted data reaches a privileged sink.
 
@@ -171,20 +213,37 @@ class Tainted:
 
     def check(self, sink: str) -> "Tainted":
         """Assert this value may reach `sink`. Returns self so it can be
-        used inline: `payload.check("goal.write").value`."""
-        if sink not in PRIVILEGED_SINKS:
+        used inline: `payload.check("goal.write").value`.
+
+        An UNKNOWN sink name raises. It used to pass: `check("goal.write2")`
+        returned happily, so a typo or a renamed sink disabled enforcement
+        silently at exactly the call site that was trying to enforce. A
+        guard that fails open on a misspelling is decoration.
+
+        Non-privileged sinks must still be declared, in `UNPRIVILEGED_SINKS`
+        — naming them is cheap and it is the only way "this sink was
+        considered" is distinguishable from "this sink was forgotten".
+        """
+        if sink in UNPRIVILEGED_SINKS:
             return self
+        if sink not in PRIVILEGED_SINKS:
+            raise UnknownSink(sink)
         ceiling = _SINK_CEILING[sink]
         if self.taint > ceiling:
             raise TaintViolation(sink, self.taint, ceiling, self.provenance)
         return self
 
     def may_reach(self, sink: str) -> bool:
-        """Non-raising form, for branching rather than enforcing."""
+        """Non-raising form, for branching rather than enforcing.
+
+        An unknown sink answers False. `UnknownSink` is deliberately NOT
+        swallowed into a True here: a branch that cannot name its sink does
+        not get to take the permitted path.
+        """
         try:
             self.check(sink)
             return True
-        except TaintViolation:
+        except (TaintViolation, UnknownSink):
             return False
 
 

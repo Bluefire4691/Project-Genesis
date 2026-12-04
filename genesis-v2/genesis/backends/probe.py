@@ -66,12 +66,22 @@ class HardwareReport:
 
 
 def _run(cmd: Sequence[str], timeout: float = 6.0) -> str:
-    """Run a probe command, returning '' on any failure. Never raises."""
+    """Run a probe command, returning '' on any failure. Never raises.
+
+    A NON-ZERO EXIT IS A FAILURE. This used to return stdout+stderr whatever
+    the exit code, so `nvidia-smi` printing "Failed to initialize NVML:
+    Driver/library version mismatch" came back truthy, contained no "not
+    found", and got "cuda" appended to the runtime list -- where it became
+    `preference_order()[0]`, i.e. the SELECTED backend. A broken driver read
+    as the best available one.
+    """
     if shutil.which(cmd[0]) is None:
         return ""
     try:
         out = subprocess.run(list(cmd), capture_output=True, text=True,
                              timeout=timeout)
+        if out.returncode != 0:
+            return ""
         return (out.stdout or "") + (out.stderr or "")
     except Exception:
         return ""
@@ -88,11 +98,18 @@ def detect_hardware() -> HardwareReport:
     devices: list[str] = []
 
     # NVIDIA
-    smi = _run(["nvidia-smi", "--query-gpu=name,memory.total",
+    # driver_version is part of the query because a driver upgrade is the
+    # single most likely cause of a prefill/decode flip, and the fingerprint
+    # has to notice it. The old query omitted it entirely.
+    smi = _run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version",
                 "--format=csv,noheader"])
-    if smi.strip() and "not found" not in smi.lower():
+    # Require a line that actually describes a device: a name and a memory
+    # figure. "Failed to initialize NVML" is neither, and used to pass.
+    nv_lines = [ln.strip() for ln in smi.splitlines()
+                if ln.count(",") >= 1 and any(c.isdigit() for c in ln)]
+    if nv_lines:
         found.append("cuda")
-        devices += [f"NVIDIA {ln.strip()}" for ln in smi.splitlines() if ln.strip()]
+        devices += [f"NVIDIA {ln}" for ln in nv_lines]
 
     # AMD
     rocm = _run(["rocminfo"]) or _run(["hipInfo"])
@@ -101,13 +118,20 @@ def detect_hardware() -> HardwareReport:
         gfx = sorted({tok for tok in rocm.split() if tok.startswith("gfx")})
         if gfx:
             devices.append("AMD " + ",".join(gfx))
+        for ln in rocm.splitlines():
+            low = ln.lower()
+            if ("runtime version" in low or "driver version" in low
+                    or "hip version" in low):
+                devices.append("ROCm " + ln.split(":")[-1].strip())
 
     # Vulkan — the widest-coverage GPU path (NVIDIA, AMD, Intel, more)
     vk = _run(["vulkaninfo", "--summary"])
     if "deviceName" in vk or "GPU id" in vk:
         found.append("vulkan")
         for ln in vk.splitlines():
-            if "deviceName" in ln:
+            # driverVersion and driverName were dropped here, which is why a
+            # Mesa or ROCm upgrade left the cached winner pinned.
+            if any(k in ln for k in ("deviceName", "driverVersion", "driverName")):
                 devices.append("Vulkan " + ln.split("=")[-1].strip())
 
     # Apple
@@ -173,26 +197,62 @@ def micro_benchmark(llm: LLMBackend, label: str,
     except Exception:
         n_prompt = max(1, len(_BENCH_PROMPT) // 4)
 
+    def _count(text: str) -> int:
+        try:
+            return max(1, llm.count_tokens(text))
+        except Exception:
+            return max(1, len(text) // 4)
+
     try:
         msgs = [Message(role="user", content=_BENCH_PROMPT)]
 
+        # ── prefill: the COLD call, before anything is cached ──────────────
         t0 = time.perf_counter()
         llm.generate(msgs, SamplingParams(max_tokens=1, temperature=0.0, seed=0))
-        t_prefill = max(time.perf_counter() - t0, 1e-6)
-        res.prefill_tps = n_prompt / t_prefill
+        t_cold = max(time.perf_counter() - t0, 1e-6)
+        res.prefill_tps = n_prompt / t_cold
+
+        # ── decode: the SLOPE between two warm calls ───────────────────────
+        #
+        # This was `t_decode = max(t_total - t_prefill, 1e-6)`, subtracting a
+        # cold-call duration from a warm one. llama-server caches the prompt,
+        # so the second call's prefill is nearly free and `t_total < t_cold`
+        # is the normal case, not the exception -- the clamp then yielded
+        # `n_out / 1e-6`. A backend with 0.40s/0.35s calls scored
+        # decode_tps = 12,000,000 while a genuinely faster one scored 60, and
+        # `probe()` pinned the slow one. The cache made a worse backend look
+        # five orders of magnitude better.
+        #
+        # Two warm calls of different lengths cancel the prefill instead of
+        # estimating it: the slope between them is decode cost per token.
+        short_n = max(1, decode_tokens // 4)
+        t0 = time.perf_counter()
+        out_short = llm.generate(msgs, SamplingParams(
+            max_tokens=short_n, temperature=0.0, seed=0))
+        t_short = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        out = llm.generate(msgs, SamplingParams(max_tokens=decode_tokens,
-                                                temperature=0.0, seed=0))
-        t_total = max(time.perf_counter() - t0, 1e-6)
-        t_decode = max(t_total - t_prefill, 1e-6)
-        try:
-            n_out = llm.count_tokens(out)
-        except Exception:
-            n_out = max(1, len(out) // 4)
-        res.decode_tps = n_out / t_decode
+        out_long = llm.generate(msgs, SamplingParams(
+            max_tokens=decode_tokens, temperature=0.0, seed=0))
+        t_long = time.perf_counter() - t0
 
-        res.ok = True
+        n_short, n_long = _count(out_short), _count(out_long)
+        d_tokens = n_long - n_short
+        d_time = t_long - t_short
+
+        if d_tokens > 0 and d_time > 0:
+            res.decode_tps = d_tokens / d_time
+            res.ok = True
+        else:
+            # Refuse to guess. A non-positive slope means the two calls are
+            # indistinguishable -- the model stopped early, hit a cache, or
+            # the timer resolution swamped the difference. Reporting 0.0 and
+            # ok=False keeps this candidate out of the decode ranking
+            # instead of letting noise win it.
+            res.decode_tps = 0.0
+            res.error = (
+                f"decode slope not measurable: {n_short}->{n_long} tokens in "
+                f"{t_short:.4f}s->{t_long:.4f}s (need both to increase)")
     except Exception as exc:
         res.error = f"{type(exc).__name__}: {exc}"
     return res
@@ -235,9 +295,28 @@ def load_cached(fingerprint: str,
         data = json.loads(path.read_text())
     except Exception:
         return None
+    # Valid JSON that is not an object used to reach `data.get(...)` and
+    # raise AttributeError straight out of `probe()` -- a cache file
+    # containing `null`, `[1,2]` or `"hello"` took the whole startup down.
+    # A cache is an optimization; a corrupt one must degrade to "no cache".
+    if not isinstance(data, dict):
+        return None
     if (data.get("version") != _PROBE_VERSION
             or data.get("fingerprint") != fingerprint):
         return None                       # hardware or driver changed
+    # `ProbeResult(**data)` did no type checking, so
+    # `{"prefill_backend": 123, "benchmarks": "nope"}` was accepted verbatim
+    # and the bad types surfaced somewhere far from here.
+    expected = {
+        "version": int, "fingerprint": str, "hardware": dict,
+        "prefill_backend": str, "decode_backend": str,
+        "benchmarks": list, "measured": bool,
+    }
+    for key, kind in expected.items():
+        if key in data and not isinstance(data[key], kind):
+            return None
+    if set(data) - set(expected):
+        return None                       # unknown keys: not ours, or stale
     try:
         return ProbeResult(**data)
     except TypeError:
@@ -246,10 +325,25 @@ def load_cached(fingerprint: str,
 
 def save_cached(result: ProbeResult,
                 cache_dir: str | os.PathLike | None = None) -> None:
+    """Write the cache atomically.
+
+    A partial write leaves JSON that parses as far as it goes, and the
+    previous direct `write_text` could be interrupted mid-file. Write to a
+    sibling temp file and rename, which is atomic on every platform we run
+    on.
+    """
+    path = _cache_path(cache_dir)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     try:
-        _cache_path(cache_dir).write_text(json.dumps(asdict(result), indent=2))
+        tmp.write_text(json.dumps(asdict(result), indent=2))
+        os.replace(tmp, path)
     except Exception:
         pass                              # cache is an optimization, never required
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def probe(candidates: dict[str, LLMBackend] | None = None,
@@ -266,7 +360,13 @@ def probe(candidates: dict[str, LLMBackend] | None = None,
 
     if not force:
         cached = load_cached(hw.fingerprint, cache_dir)
-        if cached is not None:
+        # An UNMEASURED cached result is not an answer, it is a record that
+        # measuring did not happen. Returning it regardless meant one
+        # transient outage -- a server not yet up when the first probe ran --
+        # pinned `measured=False` forever: every later probe short-circuited
+        # on the cache and never benchmarked again without `force=True`.
+        # Re-measure whenever candidates are available to measure WITH.
+        if cached is not None and (cached.measured or not candidates):
             return cached
 
     ranked = preference_order(hw.runtimes)
@@ -287,5 +387,10 @@ def probe(candidates: dict[str, LLMBackend] | None = None,
             result.decode_backend = max(good, key=lambda b: b.decode_tps).label
             result.measured = True
 
-    save_cached(result, cache_dir)
+    # Do not persist a failed measurement. Caching it is what turned a
+    # momentary outage into a permanent one; the fallback order is still
+    # returned to the caller, it just is not written down as if it had been
+    # measured.
+    if result.measured or not candidates:
+        save_cached(result, cache_dir)
     return result

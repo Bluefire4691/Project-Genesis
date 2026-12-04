@@ -136,11 +136,21 @@ class LLMBackend(ABC):
         ...
 
     def health(self) -> bool:
-        """Cheap liveness check. False rather than raising."""
+        """Cheap liveness check. False rather than raising.
+
+        Catches `Exception`, not just `BackendError`. A liveness probe that
+        raises is useless precisely when it matters -- and it did: a server
+        or proxy returning a JSON array made `capabilities()` raise
+        `AttributeError`, which went straight through `except BackendError`
+        and out of `health()`, violating this docstring. The implementations
+        are hardened too; this is the backstop, because "False rather than
+        raising" has to hold for every backend, including ones not written
+        yet.
+        """
         try:
             self.capabilities()
             return True
-        except BackendError:
+        except Exception:
             return False
 
 

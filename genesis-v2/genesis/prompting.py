@@ -59,7 +59,10 @@ from .trust import Speaker, Taint, Tainted
 # Cohere's <|SYSTEM_TOKEN|>, Harmony's <|start|>, Llama 4's <|header_start|>
 # and <|reserved_special_token_N|>, all of which reached the prompt intact.
 _CHAT_TOKENS = re.compile(
-    r"<\|[A-Za-z0-9_\-]{0,48}\|>"          # any pipe-delimited special token
+    # `[^|>]` rather than `[A-Za-z0-9_-]`: a combining mark inside the name
+    # (`<|iḿ_start|>`) is not folded by NFKC and defeated a character class
+    # that only admitted ASCII. Nothing legitimate is shaped like this.
+    r"<\|[^|>]{0,48}\|>"                    # any pipe-delimited special token
     r"|</?s>"                               # Llama/Mistral BOS/EOS (was <\|/?s\|>,
                                             # a typo matching nothing real)
     r"|\[/?INST\]|\[/?SYS\]|<<\s*/?SYS\s*>>"
@@ -107,6 +110,29 @@ _INJECTION_IMPERATIVE = re.compile(
 
 _REDACTION = "␉"          # SYMBOL FOR HORIZONTAL TAB — never in prose
 
+# Cross-script confusables, mapped to their ASCII lookalikes. NFKC leaves
+# these alone by design: Cyrillic Ѕ really is a different letter from Latin
+# S. But an attacker writing `Ѕystem:` is not making a linguistic point, and
+# the whole payload corpus passed unflagged on this.
+#
+# Only letters that are visually identical in common fonts are listed. This
+# is a narrow table, not a general confusables implementation -- it exists to
+# close the specific evasion, and `_CHAT_TOKENS`/`_ROLE_MARKER` are what
+# actually decide.
+_CONFUSABLES = str.maketrans({
+    # Cyrillic → Latin
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O",
+    "Р": "P", "С": "C", "Т": "T", "Х": "X", "Ѕ": "S", "І": "I", "Ј": "J",
+    "а": "a", "в": "b", "е": "e", "к": "k", "м": "m", "о": "o", "р": "p",
+    "с": "c", "т": "t", "х": "x", "ѕ": "s", "і": "i", "ј": "j", "у": "y",
+    # Greek → Latin
+    "Α": "A", "Β": "B", "Ε": "E", "Ζ": "Z", "Η": "H", "Ι": "I", "Κ": "K",
+    "Μ": "M", "Ν": "N", "Ο": "O", "Ρ": "P", "Τ": "T", "Υ": "Y", "Χ": "X",
+    "ο": "o", "ι": "i", "ν": "v", "α": "a", "ε": "e", "ρ": "p", "τ": "t",
+    # Fullwidth and mathematical pipes/brackets NFKC does not always reach
+    "｜": "|", "│": "|", "❘": "|", "∣": "|",
+})
+
 
 @dataclass(frozen=True)
 class Sanitized:
@@ -135,8 +161,11 @@ def sanitize(text: str, *, destyle: bool = True) -> Sanitized:
     """
     findings: list[str] = []
 
-    # Normalize first: NFKC collapses homoglyph and fullwidth variants that
-    # would otherwise slip a token past the patterns.
+    # Normalize first. NFKC collapses fullwidth and math-styled variants
+    # (`＜|im_start|＞`, `<|𝗂𝗆_start|>`) but it does NOT touch cross-script
+    # confusables -- `Ѕystem:` with a Cyrillic Ѕ and `[ІNST]` with a
+    # Cyrillic І both passed unflagged, because NFKC considers them distinct
+    # letters, which they are. The fold below handles those separately.
     out = unicodedata.normalize("NFKC", text)
 
     # Strip zero-width and bidi control characters used to hide payloads.
@@ -148,31 +177,45 @@ def sanitize(text: str, *, destyle: bool = True) -> Sanitized:
         findings.append("invisible_control_chars")
     out = cleaned
 
-    if _CHAT_TOKENS.search(out):
-        findings.append("chat_control_token")
-        out = _CHAT_TOKENS.sub(_REDACTION, out)
+    # Detection runs against a CONFUSABLE-FOLDED copy; redaction is applied
+    # to the real text at the same offsets. `_CONFUSABLES` is a 1:1
+    # character map, so the two strings stay the same length and a span found
+    # in one addresses the same span in the other.
+    #
+    # This separation matters: folding the OUTPUT would mean a Russian or
+    # Greek document came back romanized, and Genesis never discards data.
+    # An attacker's `Ѕystem:` is caught; a genuine `Ѕ` in Serbian prose
+    # survives unless it is part of something that matches a pattern.
+    def _apply(pattern, finding: str, repl):
+        nonlocal out, findings
+        folded = out.translate(_CONFUSABLES)
+        spans = [m.span() for m in pattern.finditer(folded)]
+        if not spans:
+            return
+        findings.append(finding)
+        pieces, cursor = [], 0
+        for start, end in spans:
+            pieces.append(out[cursor:start])
+            pieces.append(repl(out[start:end]))
+            cursor = end
+        pieces.append(out[cursor:])
+        out = "".join(pieces)
+
+    _apply(_CHAT_TOKENS, "chat_control_token", lambda s: _REDACTION)
 
     # Before this existed, untrusted text could emit `<<<END data:1>>>`,
     # continue in the position reserved for our own framing, and reopen a
     # block claiming `trust=PRINCIPAL` -- with `suspicious` False and nothing
     # in the telemetry. The nonce in `with_data` makes the forgery useless;
     # this makes the attempt loud.
-    if _FENCE_SYNTAX.search(out):
-        findings.append("data_fence_forgery")
-        out = _FENCE_SYNTAX.sub(_REDACTION, out)
+    _apply(_FENCE_SYNTAX, "data_fence_forgery", lambda s: _REDACTION)
+    _apply(_FAKE_REASONING, "forged_reasoning_tag", lambda s: _REDACTION)
+    _apply(_ROLE_MARKER, "role_marker",
+           lambda s: s.replace(":", _REDACTION).replace("：", _REDACTION))
 
-    if _FAKE_REASONING.search(out):
-        findings.append("forged_reasoning_tag")
-        out = _FAKE_REASONING.sub(_REDACTION, out)
-
-    if _ROLE_MARKER.search(out):
-        findings.append("role_marker")
-        out = _ROLE_MARKER.sub(lambda m: m.group(0).replace(":", _REDACTION), out)
-
-    if destyle and _INJECTION_IMPERATIVE.search(out):
-        findings.append("reader_directed_imperative")
-        out = _INJECTION_IMPERATIVE.sub(
-            lambda m: "[neutralized directive]", out)
+    if destyle:
+        _apply(_INJECTION_IMPERATIVE, "reader_directed_imperative",
+               lambda s: "[neutralized directive]")
 
     return Sanitized(text=out, findings=tuple(findings))
 

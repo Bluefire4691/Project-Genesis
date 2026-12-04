@@ -52,6 +52,30 @@ def _rel(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+def _package_rel(path: Path, root: Path) -> str:
+    """Path relative to the PACKAGE root, not to wherever the linter was run.
+
+    `_vendor_allowed` matched `rel.startswith("genesis/backends/")`, so
+    running this from the repository root --
+    `python genesis-v2/tools/lint_vendor_strings.py .` -- prefixed every path
+    with `genesis-v2/`, nothing matched the allowlist, and the linter
+    reported 44 false violations including every backend file and itself.
+    A guard that cries wolf from the obvious invocation gets ignored, which
+    is the same as not having one.
+
+    The package root is the directory containing `pyproject.toml` or the
+    `genesis/` package; anchor on that and the answer stops depending on the
+    caller's working directory.
+    """
+    for parent in [path.parent, *path.parents]:
+        if (parent / "pyproject.toml").exists() or (parent / "genesis").is_dir():
+            try:
+                return path.relative_to(parent).as_posix()
+            except ValueError:
+                break
+    return _rel(path, root)
+
+
 def _vendor_allowed(rel: str) -> bool:
     return any(rel.startswith(d + "/") or rel == d for d in ALLOWED_VENDOR_DIRS)
 
@@ -63,7 +87,8 @@ def check(root: Path) -> list[str]:
         if any(part in SKIP_DIRS for part in path.parts):
             continue
         rel = _rel(path, root)
-        if rel == "tools/lint_vendor_strings.py":
+        pkg_rel = _package_rel(path, root)
+        if pkg_rel == "tools/lint_vendor_strings.py":
             continue                       # this file names them by necessity
 
         try:
@@ -73,16 +98,32 @@ def check(root: Path) -> list[str]:
             continue
 
         # 2. Trust-namespace join — checked everywhere, including tests.
-        # The only escape is an explicit, greppable marker, so a real
-        # violation can never be waved through by living in the wrong folder.
-        if TRUST_JOIN.search(text) and "lint:allow-trust-join" not in text:
+        #
+        # The escape marker is LINE-SCOPED. It used to be file-wide: one
+        # `lint:allow-trust-join` anywhere disabled the check for that whole
+        # file forever, including violations added later. tests/
+        # test_backends.py already carried one, so any real join added to
+        # that 295-line file was invisible. The marker must now sit on the
+        # matching line, or on the line above it.
+        lines = text.splitlines()
+        for match in TRUST_JOIN.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 1
+            # The matching line plus the three above it, so a marker can sit
+            # on the line or in a short comment introducing it. Still a
+            # world away from file-wide, which waved through a whole
+            # 295-line file on one marker in its docstring.
+            window = lines[max(0, lineno - 4):lineno + 1]
+            if any("lint:allow-trust-join" in ln for ln in window):
+                continue
             problems.append(
-                f"{rel}: joins source_trust with holder_authority. "
+                f"{rel}:{lineno}: joins source_trust with holder_authority. "
                 f"These namespaces mean different things (accuracy vs "
                 f"authoritativeness-for-a-population); merging them ranks "
-                f"moral traditions by truthfulness. See docs/v2/EPISTEMICS.md.")
+                f"moral traditions by truthfulness. See docs/v2/EPISTEMICS.md. "
+                f"If this is genuinely not a join, put lint:allow-trust-join "
+                f"on it or just above it.")
 
-        if _vendor_allowed(rel):
+        if _vendor_allowed(pkg_rel):
             continue
 
         # 1. Vendor strings / device leakage above the boundary.
