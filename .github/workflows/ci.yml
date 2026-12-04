@@ -1,0 +1,152 @@
+name: CI
+
+# Three documents (PROJECT_BOARD.md items 0.2 and 2.1b, and
+# docs/v2/EPISTEMICS.md §3d) claimed invariants were "CI-enforced" while no
+# CI existed -- the guard script was real but only ran if someone remembered.
+# This makes the claim true.
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  v2:
+    name: genesis-v2 (invariants + contract tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install
+        working-directory: genesis-v2
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      # The portability and trust-namespace invariants. This is the check the
+      # docs promised: vendor names only under genesis/backends/, and
+      # source_trust never joined with holder_authority.
+      - name: Invariant guard
+        working-directory: genesis-v2
+        run: python tools/lint_vendor_strings.py .
+
+      - name: Contract tests
+        working-directory: genesis-v2
+        run: python -m pytest tests/ -q
+
+  v1:
+    name: project-genesis (regression suite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest numpy requests nltk rich
+
+      # WordNet is required by the ingestion tests. The download is pinned to
+      # the two corpora actually used; a failure here fails the job rather
+      # than silently skipping tests.
+      - name: WordNet data
+        run: |
+          python - <<'PY'
+          import nltk
+          for pkg in ("wordnet", "omw-1.4"):
+              nltk.download(pkg, quiet=True)
+          from nltk.corpus import wordnet
+          assert wordnet.synsets("lake"), "WordNet did not load"
+          print("WordNet ready")
+          PY
+
+      - name: Suite
+        working-directory: project-genesis
+        run: python -m pytest -q
+
+  hygiene:
+    name: repo hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # Compiled bytecode was committed once because the root .gitignore
+      # lacked Python patterns. Checked rather than remembered.
+      - name: No build artifacts tracked
+        run: |
+          if git ls-files | grep -E '__pycache__|\.py[cod]$|\.pytest_cache'; then
+            echo "::error::build artifacts are tracked in git"
+            exit 1
+          fi
+          echo "no tracked build artifacts"
+
+      # Every .bat launcher must be able to resolve the .ps1 it invokes.
+      # A launcher once shipped one directory away from its script.
+      - name: Launchers resolve their scripts
+        run: |
+          python - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          bad = []
+          for bat in sorted(root.glob("*.bat")):
+              txt = bat.read_text(encoding="utf-8", errors="replace")
+              targets = set(re.findall(r'(?<![\w%~])([A-Za-z0-9_\-]+\.ps1)', txt))
+              for t in targets:
+                  if not (root / t).exists():
+                      bad.append(f"{bat.name} -> {t} not found at repo root")
+          print("\n".join(bad) if bad else "all launchers resolve")
+          sys.exit(1 if bad else 0)
+          PY
+
+      # Documentation rot is the kind that nobody notices: a review found a
+      # link to an INFRASTRUCTURE.md that had been folded into another file,
+      # and CLAUDE.md pointing at root-level documents as if they were its
+      # siblings. Only explicit [text](path) links are checked -- a bare
+      # `filename.py` in prose is prose, not a link.
+      - name: Markdown links resolve
+        run: |
+          python - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(".").resolve()
+          bad = []
+          for md in sorted(root.rglob("*.md")):
+              if any(p in md.parts for p in (".git", ".pytest_cache", "node_modules")):
+                  continue
+              text = md.read_text(encoding="utf-8", errors="replace")
+              for m in re.finditer(r"\[([^\]]{1,80})\]\(([^)\s]+)\)", text):
+                  target = m.group(2).split("#")[0].strip()
+                  if not target or target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  if not (md.parent / target).exists():
+                      bad.append(f"{md.relative_to(root)}: [{m.group(1)[:40]}] -> {target}")
+          if bad:
+              print("::error::broken markdown links")
+              print("\n".join(bad))
+              sys.exit(1)
+          print("all markdown links resolve")
+          PY
+
+      - name: All Python parses
+        run: |
+          python - <<'PY'
+          import ast, pathlib, sys
+          bad = []
+          for p in pathlib.Path(".").rglob("*.py"):
+              if ".git" in p.parts or "__pycache__" in p.parts:
+                  continue
+              try:
+                  ast.parse(p.read_text(encoding="utf-8", errors="replace"))
+              except SyntaxError as e:
+                  bad.append(f"{p}:{e.lineno}: {e.msg}")
+          print("\n".join(bad) if bad else "all files parse")
+          sys.exit(1 if bad else 0)
+          PY
