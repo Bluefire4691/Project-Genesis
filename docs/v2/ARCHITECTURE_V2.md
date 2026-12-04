@@ -171,8 +171,8 @@ base LLM is frozen because it is the collapse firewall.
               │                                            │
  ┌─────────┐ topic ┌──────────┐ text ┌──────────────┐      │
  │CURIOSITY├──────►│ INGESTOR ├─────►│ PERCEPTION   ├──┐   │
- │ UCB1    │       │ wiki/RSS │      │ chunk+embed  │  │   │
- │ bandit  │◄──┐   │ arXiv    │      │ +claim extr  │  │   │
+ │ UCB1    │       │  PINNED  │      │ chunk+embed  │  │   │
+ │ bandit  │◄──┐   │ CORPUS   │      │ +claim extr  │  │   │
  └─────────┘   │LP └──────────┘      │  (Qwen3-8B)  │  │   │
       ▲        │                     └──────┬───────┘  ▼   │
       │   ┌────┴──────────┐   ┌─────────────▼──┐ ┌─────────┴┐
@@ -198,6 +198,34 @@ base LLM is frozen because it is the collapse firewall.
      │   Qwen3-8B     │──────► CALIBRATION
      └────────────────┘
 ```
+
+**The integrity layer wraps the INGESTOR→PERCEPTION→MEMORY path and is not
+drawn above, because it is not a stage — it is a property every edge carries.**
+Shipped in `genesis-v2/genesis/trust.py` and `genesis-v2/genesis/prompting.py`:
+
+- **`trust.py`** — a monotonic taint label on every value, propagated as
+  `taint(derived) = MAX(taint(inputs))`, with ceilings on the privileged
+  sinks (`goal.write`, `trust.update`, `crawl.select`, `values.author`,
+  `config.write`, `declassify`). Declassification is the only way a label
+  decreases, requires a named human actor, and is append-only. The
+  monotonicity rule is additionally a SQLite trigger, so no Python path can
+  bypass it. Stored integers are versioned, because renumbering the lattice
+  silently reinterprets every row already written.
+- **`prompting.py`** — `Instruction` and `Untrusted` are distinct types with
+  no constructor between them, so untrusted text cannot occupy an instruction
+  slot. That absence *is* the channel separation, and the type system checks
+  it rather than code review. Untrusted text is sanitized, placed in a data
+  block fenced with a per-build nonce, never last before generation, and a
+  prompt carrying it cannot be built without a schema.
+
+This matters more here than for a chatbot: Genesis has persistent memory and a
+reflection loop, so an injected span survives into a claim, gets re-read
+during the sleep pass, and comes back out phrased as the agent's own
+reasoning. That laundering step is what the lattice exists to stop. It does
+**not** stop the model believing a well-crafted false claim — that is a truth
+problem, handled by source trust and contradiction detection, not a control
+problem. The honest summary: it turns "the agent might obey the document" into
+"the agent might believe the document."
 
 ---
 

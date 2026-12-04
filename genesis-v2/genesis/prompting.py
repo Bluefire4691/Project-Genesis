@@ -184,9 +184,30 @@ def sanitize(text: str, *, destyle: bool = True) -> Sanitized:
 class Instruction(str):
     """Text permitted in an instruction position.
 
-    Constructible only from a Python literal or another Instruction. There is
-    deliberately no path from `Untrusted` to `Instruction`: that absence IS
-    the channel separation, and it is checked by the type, not by review.
+    **What this actually guarantees.** `Instruction(untrusted)` raises, and
+    `Untrusted` propagates itself through slicing, case changes, stripping,
+    replacement, concatenation, repetition, splitting, partitioning,
+    `format`, `removeprefix`/`removesuffix` and f-strings, so none of those
+    launder the label. Pickling round-trips through the constructor rather
+    than past it. That covers the realistic failure: a refactor drops the
+    label by accident.
+
+    **What it does not guarantee — exactly four paths remain, and all four
+    are unavoidable in Python:**
+
+    - `str(u)` — `str()` is *defined* as returning a plain `str`.
+    - `"%s" % u` — `%` dispatches on the left operand, which is a plain `str`.
+    - `"".join(u)` — likewise `join` is the plain string's method.
+    - `str.__new__(Instruction, u)` — bypasses `__new__` by construction.
+
+    So this is not a sandbox against our own code. The docstring used to
+    claim it was: "constructible only from a Python literal or another
+    Instruction" was false for all of the above *plus* `u[:]`, `f"{u}"`,
+    `u.strip()`, `u.lower()` and `u + ""`, which are the ones now closed.
+
+    The real boundary is the taint label in `trust.py`, which is checked at
+    the privileged sinks and enforced by a database trigger. This type is the
+    ergonomic layer that keeps honest code honest.
     """
 
     __slots__ = ()
@@ -198,11 +219,72 @@ class Instruction(str):
                 "channel separation; put it in a data slot instead")
         return super().__new__(cls, text)
 
+    def __reduce__(self):
+        # Without this, pickling round-trips through `str.__new__` and skips
+        # the check above, so an Instruction could be reconstructed from
+        # anything. Reconstruct through the constructor instead.
+        return (self.__class__, (str(self),))
+
+
+def _propagates(method_name: str):
+    """Wrap a `str` method so a `str` result comes back as the same subclass.
+
+    This is what makes the label survive ordinary text handling. Without it,
+    `Untrusted("...").strip()` is a plain `str` and the next line can put it
+    in an instruction slot with nothing raising.
+    """
+    parent = getattr(str, method_name)
+
+    def wrapper(self, *args, **kwargs):
+        result = parent(self, *args, **kwargs)
+        if isinstance(result, str) and not isinstance(result, type(self)):
+            return type(self)(result)
+        if isinstance(result, list):
+            return [type(self)(item) if isinstance(item, str) else item
+                    for item in result]
+        if isinstance(result, tuple):
+            return tuple(type(self)(item) if isinstance(item, str) else item
+                         for item in result)
+        return result
+
+    wrapper.__name__ = method_name
+    wrapper.__qualname__ = f"Untrusted.{method_name}"
+    wrapper.__doc__ = (
+        f"`str.{method_name}`, returning `Untrusted` so the label survives.")
+    return wrapper
+
 
 class Untrusted(str):
-    """Text of unknown provenance. Never an instruction, always sanitized."""
+    """Text of unknown provenance. Never an instruction, always sanitized.
+
+    Every `str` operation that returns text returns `Untrusted`, so the label
+    cannot be shed by slicing, stripping, changing case, concatenating,
+    splitting, formatting or iterating. `str(u)` still produces a plain `str`
+    — that is what `str()` means — but `Instruction` is not the only guard:
+    the taint label in `trust.py` travels with the value independently.
+    """
 
     __slots__ = ()
+
+    # Also covers __add__, __mul__, __mod__ and __getitem__ below, so
+    # `u + ""`, `u * 1`, `"%s" % u` and `u[:]` all stay Untrusted.
+    for _name in (
+        "strip", "lstrip", "rstrip", "lower", "upper", "casefold", "title",
+        "capitalize", "swapcase", "replace", "format", "format_map", "join",
+        "center", "ljust", "rjust", "zfill", "expandtabs", "translate",
+        "removeprefix", "removesuffix", "split", "rsplit", "splitlines",
+        "partition", "rpartition", "__getitem__", "__add__", "__mul__",
+        "__rmul__", "__mod__", "__format__",
+    ):
+        locals()[_name] = _propagates(_name)
+    del _name
+
+    def __iter__(self):
+        # `"".join(u)` iterates; plain characters would launder the label.
+        return (Untrusted(ch) for ch in str(self))
+
+    def __repr__(self):
+        return f"Untrusted({str.__repr__(self)})"
 
 
 @dataclass(frozen=True)

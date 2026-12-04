@@ -192,13 +192,78 @@ class Tainted:
 # Declassification — the only way taint decreases, and it is auditable
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Operator registry — who may declassify
+# ---------------------------------------------------------------------------
+#
+# Declassification is the only operation that lowers a taint label, which
+# makes it the most privileged control in the system. It was guarded by an
+# exact-match denylist against four strings, and the following all passed as
+# "human actors": "genesis.", "genesis-agent", "the agent", "agent2",
+# "Genesis Engine", "root", "self", "autonomous loop".
+#
+# A denylist is the wrong shape for this. An identity is now valid only if it
+# has been REGISTERED, which is an act outside the agent's reach, and the
+# agent-name check survives as a second gate on registration itself —
+# normalized, so punctuation and digits do not evade it.
+
+_REGISTERED_OPERATORS: set[str] = set()
+
+#: Stems that may never be registered, matched after normalization. These are
+#: not a security boundary on their own -- the allowlist is -- but they stop
+#: an operator registering a name that reads as the agent and makes an audit
+#: trail say a human did something the agent did.
+_AGENT_STEMS = ("genesis", "agent", "system", "daemon", "service", "bot",
+                "root", "admin", "self", "auto", "loop", "engine", "claude",
+                "assistant", "model", "llm")
+
+
+def _normalize_identity(identity: str) -> str:
+    """Lowercase, letters only. "Genesis-Engine 2" -> "genesisengine"."""
+    return "".join(ch for ch in str(identity).lower() if ch.isalpha())
+
+
+def register_operator(identity: str) -> str:
+    """Register a human identity permitted to declassify.
+
+    Seeded out of band -- from the operator's own configuration, not from
+    anything the agent produced. Returns the normalized form actually stored.
+    """
+    normalized = _normalize_identity(identity)
+    if len(normalized) < 2:
+        raise ValueError(
+            f"operator identity {identity!r} has no name in it; "
+            f"declassification must be attributable to a person")
+    for stem in _AGENT_STEMS:
+        if stem in normalized:
+            raise ValueError(
+                f"operator identity {identity!r} reads as the agent or the "
+                f"machine (matched {stem!r}); a declassification must be "
+                f"attributable to a person, and an audit trail that says "
+                f"otherwise is worse than no audit trail")
+    _REGISTERED_OPERATORS.add(normalized)
+    return normalized
+
+
+def registered_operators() -> frozenset[str]:
+    return frozenset(_REGISTERED_OPERATORS)
+
+
+def is_registered_operator(identity: str) -> bool:
+    return _normalize_identity(identity) in _REGISTERED_OPERATORS
+
+
 @dataclass
 class Declassification:
     """A logged human decision to lower a taint label.
 
     Append-only by construction: there is no revoke, only a later record.
     If this is ever issued programmatically the whole lattice is void, so
-    `actor` is required and must not be the agent.
+    `actor` must be a registered operator — see `register_operator`.
+
+    One record authorizes ONE lowering. Without `consumed_at`, a single
+    row licensed unlimited repeated decreases of the same subject, which
+    turns a one-time human decision into a standing permission.
     """
 
     subject_id: str
@@ -211,10 +276,21 @@ class Declassification:
     def __post_init__(self):
         if self.to_taint > self.from_taint:
             raise ValueError("declassification must lower taint")
-        if self.actor.strip().lower() in ("genesis", "agent", "system", ""):
+        if self.to_taint == self.from_taint:
             raise ValueError(
-                "declassification requires a human actor; the agent may not "
-                "declassify its own inputs")
+                "declassification must change the label; a no-op record "
+                "would consume a one-shot authorization for nothing")
+        if not str(self.reason).strip():
+            raise ValueError(
+                "declassification requires a stated reason; the record is "
+                "the only thing that makes this auditable")
+        if not is_registered_operator(self.actor):
+            raise ValueError(
+                f"actor {self.actor!r} is not a registered operator. "
+                f"Declassification is the only operation that lowers trust, "
+                f"so the actor must be on the allowlist seeded out of band "
+                f"— not merely absent from a denylist. "
+                f"Registered: {sorted(_REGISTERED_OPERATORS) or '(none)'}")
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +336,17 @@ CREATE TABLE IF NOT EXISTS trust_meta(
 INSERT OR IGNORE INTO trust_meta(key, value)
     VALUES ('lattice_version', '{LATTICE_VERSION}');
 
+-- The operator allowlist, seeded out of band from the operator's own
+-- configuration -- never from anything the agent produced. `identity` is the
+-- normalized form `_normalize_identity` returns: lowercase letters only, so
+-- "genesis-agent", "agent2" and "Genesis Engine" cannot slip past as
+-- distinct strings.
+CREATE TABLE IF NOT EXISTS operator(
+    identity   TEXT PRIMARY KEY,
+    registered REAL NOT NULL,
+    CHECK (length(identity) >= 2)
+);
+
 CREATE TABLE IF NOT EXISTS declassification(
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     subject_id  TEXT NOT NULL,
@@ -268,12 +355,70 @@ CREATE TABLE IF NOT EXISTS declassification(
     actor       TEXT NOT NULL,
     reason      TEXT NOT NULL,
     at          REAL NOT NULL,
-    CHECK (to_taint <= from_taint),
-    CHECK (lower(trim(actor)) NOT IN ('genesis','agent','system',''))
+    -- The normalized identity, computed in Python by `_normalize_identity`
+    -- and stored alongside the actor's own spelling. Normalizing here rather
+    -- than in SQL keeps one implementation of the rule instead of two that
+    -- can drift.
+    actor_identity TEXT NOT NULL,
+    -- NULL until the authorization has been spent. One human decision
+    -- authorizes ONE lowering; without this a single row was a standing
+    -- permission to re-lower the same subject without limit.
+    consumed_at REAL,
+    CHECK (to_taint < from_taint),
+    CHECK (length(trim(reason)) > 0)
 );
 
--- Monotonicity, enforced in the database so no Python path can bypass it.
--- Lowering a claim's taint requires a matching declassification row.
+-- An allowlist, not a denylist. The previous CHECK rejected four exact
+-- strings and admitted "genesis.", "the agent", "agent2", "root" and "self".
+-- A CHECK cannot hold a subquery in SQLite, so this is a trigger.
+CREATE TRIGGER IF NOT EXISTS declassification_actor_registered
+BEFORE INSERT ON declassification
+FOR EACH ROW WHEN NOT EXISTS (
+    SELECT 1 FROM operator WHERE identity = NEW.actor_identity
+)
+BEGIN
+    SELECT RAISE(ABORT,
+        'declassification actor is not a registered operator');
+END;
+
+-- Spend the authorization. Both paths that lower a label consume exactly the
+-- row that permitted it, so the next attempt has to be authorized afresh.
+CREATE TRIGGER IF NOT EXISTS declassification_consume_on_update
+AFTER UPDATE OF taint ON claim
+FOR EACH ROW WHEN NEW.taint < OLD.taint
+BEGIN
+    UPDATE declassification SET consumed_at = julianday('now')
+    WHERE id = (
+        SELECT id FROM declassification
+        WHERE subject_id = CAST(OLD.id AS TEXT)
+          AND from_taint = OLD.taint AND to_taint = NEW.taint
+          AND consumed_at IS NULL
+        ORDER BY id LIMIT 1
+    );
+END;
+
+-- The high-water mark. `claim.taint` says what a row claims to be NOW;
+-- this says the least-trusted label that row has EVER carried, and it
+-- outlives the row. Without it the monotonicity trigger below guarded only
+-- UPDATE, so DELETE-then-INSERT -- or a single `INSERT OR REPLACE` -- walked
+-- a claim from WEB all the way to CONSTITUTION unchallenged, which is the
+-- whole lattice defeated by a statement that never mentions taint.
+CREATE TABLE IF NOT EXISTS taint_floor(
+    subject_id TEXT PRIMARY KEY,
+    floor      INTEGER NOT NULL
+);
+
+-- The floor itself may only rise. Nothing in the system has a reason to
+-- lower it, so make it structurally impossible rather than conventional.
+CREATE TRIGGER IF NOT EXISTS taint_floor_monotonic
+BEFORE UPDATE OF floor ON taint_floor
+FOR EACH ROW WHEN NEW.floor < OLD.floor
+BEGIN
+    SELECT RAISE(ABORT, 'taint floor may not decrease');
+END;
+
+-- Monotonicity on UPDATE. Lowering a claim's taint requires a matching
+-- declassification row.
 CREATE TRIGGER IF NOT EXISTS claim_taint_monotonic
 BEFORE UPDATE OF taint ON claim
 FOR EACH ROW WHEN NEW.taint < OLD.taint
@@ -284,7 +429,78 @@ BEGIN
         WHERE subject_id = CAST(OLD.id AS TEXT)
           AND to_taint  = NEW.taint
           AND from_taint = OLD.taint
+          AND consumed_at IS NULL
     );
+END;
+
+-- Monotonicity on INSERT, against the surviving floor. This is what closes
+-- the delete-and-reinsert path: the row can go, the floor cannot.
+CREATE TRIGGER IF NOT EXISTS claim_taint_floor_on_insert
+BEFORE INSERT ON claim
+FOR EACH ROW WHEN EXISTS (
+    SELECT 1 FROM taint_floor
+    WHERE subject_id = CAST(NEW.id AS TEXT) AND floor > NEW.taint
+)
+BEGIN
+    SELECT RAISE(ABORT, 'taint may not be lowered by reinsertion')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM declassification d
+        JOIN taint_floor f ON f.subject_id = d.subject_id
+        WHERE d.subject_id = CAST(NEW.id AS TEXT)
+          AND d.to_taint   = NEW.taint
+          AND d.from_taint = f.floor
+          AND d.consumed_at IS NULL
+    );
+END;
+
+-- Spend the authorization on the reinsertion path too, or one human decision
+-- could be replayed by deleting and reinserting repeatedly. Created before
+-- the floor-raising trigger so it sees the floor as the guard above did.
+CREATE TRIGGER IF NOT EXISTS declassification_consume_on_insert
+AFTER INSERT ON claim
+FOR EACH ROW WHEN EXISTS (
+    SELECT 1 FROM taint_floor
+    WHERE subject_id = CAST(NEW.id AS TEXT) AND floor > NEW.taint
+)
+BEGIN
+    UPDATE declassification SET consumed_at = julianday('now')
+    WHERE id = (
+        SELECT d.id FROM declassification d
+        JOIN taint_floor f ON f.subject_id = d.subject_id
+        WHERE d.subject_id = CAST(NEW.id AS TEXT)
+          AND d.to_taint   = NEW.taint
+          AND d.from_taint = f.floor
+          AND d.consumed_at IS NULL
+        ORDER BY d.id LIMIT 1
+    );
+END;
+
+-- Keep the floor current. Both of these only ever raise it, because
+-- MAX(old, new) is the whole rule.
+--
+-- Note the consequence: an authorized declassification does NOT lower the
+-- floor. The floor records that this content was once WEB, which stays true
+-- however it is relabelled, so a later reinsertion needs a fresh
+-- authorization written against the floor rather than against the current
+-- label. That is deliberate -- the floor exists precisely to stop the
+-- unlogged path, and forgetting the original tier is what made that path
+-- work.
+CREATE TRIGGER IF NOT EXISTS claim_taint_floor_after_insert
+AFTER INSERT ON claim
+FOR EACH ROW
+BEGIN
+    INSERT INTO taint_floor(subject_id, floor)
+        VALUES (CAST(NEW.id AS TEXT), NEW.taint)
+    ON CONFLICT(subject_id) DO UPDATE SET floor = MAX(floor, NEW.taint);
+END;
+
+CREATE TRIGGER IF NOT EXISTS claim_taint_floor_after_update
+AFTER UPDATE OF taint ON claim
+FOR EACH ROW
+BEGIN
+    INSERT INTO taint_floor(subject_id, floor)
+        VALUES (CAST(NEW.id AS TEXT), NEW.taint)
+    ON CONFLICT(subject_id) DO UPDATE SET floor = MAX(floor, NEW.taint);
 END;
 """
 
@@ -423,6 +639,43 @@ def sink_report() -> str:
     for sink in sorted(PRIVILEGED_SINKS):
         lines.append(f"  {sink:<16} <= {_SINK_CEILING[sink].name}")
     return "\n".join(lines)
+
+
+def seed_operators(conn, identities: Iterable[str]) -> list[str]:
+    """Register operator identities in Python AND in the database.
+
+    Two stores have to agree for the allowlist to mean anything: the Python
+    guard on `Declassification`, and the SQL trigger that the agent cannot
+    reach around. This writes both from one call so they cannot drift.
+    """
+    import time
+    stored = []
+    for identity in identities:
+        normalized = register_operator(identity)
+        conn.execute(
+            "INSERT INTO operator(identity, registered) VALUES(?, ?) "
+            "ON CONFLICT(identity) DO NOTHING", (normalized, time.time()))
+        stored.append(normalized)
+    conn.commit()
+    return stored
+
+
+def write_declassification(conn, d: Declassification) -> int:
+    """Insert a declassification, with the normalized identity alongside it.
+
+    Going through here rather than writing the row by hand is what keeps
+    `actor_identity` consistent with `_normalize_identity` — the SQL trigger
+    checks that column, so a hand-written row with the wrong normalization is
+    rejected rather than silently trusted.
+    """
+    cur = conn.execute(
+        "INSERT INTO declassification"
+        "(subject_id, from_taint, to_taint, actor, reason, at, actor_identity)"
+        " VALUES(?,?,?,?,?,?,?)",
+        (d.subject_id, int(d.from_taint), int(d.to_taint), d.actor,
+         d.reason, d.at, _normalize_identity(d.actor)))
+    conn.commit()
+    return cur.lastrowid
 
 
 def provenance_json(t: Tainted) -> str:
