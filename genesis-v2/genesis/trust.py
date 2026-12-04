@@ -62,13 +62,22 @@ from typing import Iterable, Sequence
 
 class Taint(IntEnum):
     """Integrity label. Lower is more trusted. Ordering is load-bearing:
-    propagation takes the MAX, so trust only ever flows downward."""
+    propagation takes the MAX, so trust only ever flows downward.
 
-    PRINCIPAL = 0    # the human operator, typed into the UI
-    CONSTITUTION = 0  # the engine's own compile-time rules (same authority)
-    CORPUS = 1       # the pinned, version-locked local corpus
-    WEB = 2          # anything fetched from the open web
-    QUARANTINE = 3   # explicitly distrusted; readable, never actionable
+    CONSTITUTION and PRINCIPAL are DISTINCT tiers. They previously shared
+    the value 0, which silently made CONSTITUTION an *alias* for PRINCIPAL:
+    it vanished from `list(Taint)`, and `Taint.CONSTITUTION.name` returned
+    "PRINCIPAL", so every message about engine rules mislabelled them as
+    human input. Enforcement still held (WEB was blocked either way), but
+    the tier the docstring promised did not exist, and no sink could ever
+    require authority the human lacks.
+    """
+
+    CONSTITUTION = 0  # the engine's own compile-time rules; not user-settable
+    PRINCIPAL = 1     # the human operator, typed into the UI
+    CORPUS = 2        # the pinned, version-locked local corpus
+    WEB = 3           # anything fetched from the open web
+    QUARANTINE = 4    # explicitly distrusted; readable, never actionable
 
     @classmethod
     def combine(cls, taints: Iterable["Taint"]) -> "Taint":
@@ -212,10 +221,14 @@ class Declassification:
 # SQLite DDL — the trigger is what makes the rule unbypassable by any code path
 # ---------------------------------------------------------------------------
 
-TAINT_SCHEMA = """
--- Integrity label on every claim. Default WEB: unlabeled data is untrusted,
--- so forgetting to set it fails closed rather than open.
-ALTER TABLE claim ADD COLUMN taint INTEGER NOT NULL DEFAULT 2;
+# The default is DERIVED FROM THE ENUM, never hardcoded. A literal here once
+# said DEFAULT 2, which meant WEB under the original numbering; renumbering the
+# lattice would silently have made unlabelled rows CORPUS — i.e. MORE trusted —
+# which is precisely the direction a security default must never drift.
+TAINT_SCHEMA = f"""
+-- Integrity label on every claim. Defaults to the LEAST trusted ordinary tier
+-- (WEB), so a code path that forgets to label a row fails closed, not open.
+ALTER TABLE claim ADD COLUMN taint INTEGER NOT NULL DEFAULT {int(Taint.WEB)};
 
 CREATE TABLE IF NOT EXISTS declassification(
     id          INTEGER PRIMARY KEY AUTOINCREMENT,

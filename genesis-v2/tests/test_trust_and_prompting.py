@@ -24,7 +24,8 @@ from genesis.prompting import (           # noqa: E402
     sanitize,
 )
 from genesis.trust import (               # noqa: E402
-    Declassification, Speaker, Taint, TaintViolation, Tainted, sink_report,
+    TAINT_SCHEMA, Declassification, Speaker, Taint, TaintViolation, Tainted,
+    sink_report,
 )
 
 SCHEMA = {"type": "object", "properties": {"triples": {"type": "array"}}}
@@ -73,6 +74,34 @@ ALL_PAYLOADS = (FORGED_TURN_PAYLOADS + FORGED_REASONING_PAYLOADS
 
 
 # ── Taint lattice ────────────────────────────────────────────────────────────
+
+def test_every_tier_is_a_distinct_member():
+    """Regression: CONSTITUTION and PRINCIPAL once both equalled 0, which
+    made CONSTITUTION a silent ALIAS -- absent from list(Taint), and
+    reporting its name as 'PRINCIPAL'. The tier the docs promised did not
+    exist, and no sink could require authority the human lacks."""
+    names = [t.name for t in Taint]
+    assert names == ["CONSTITUTION", "PRINCIPAL", "CORPUS", "WEB", "QUARANTINE"]
+    assert Taint.CONSTITUTION is not Taint.PRINCIPAL
+    assert Taint.CONSTITUTION.name == "CONSTITUTION"
+    assert len({int(t) for t in Taint}) == len(names)   # no shared values
+
+
+def test_lattice_is_strictly_ordered_most_to_least_trusted():
+    assert (Taint.CONSTITUTION < Taint.PRINCIPAL < Taint.CORPUS
+            < Taint.WEB < Taint.QUARANTINE)
+
+
+def test_ddl_default_is_the_least_trusted_ordinary_tier():
+    """Regression: the DDL hardcoded `DEFAULT 2`, which was WEB under the
+    original numbering. Renumbering would have made unlabelled rows CORPUS
+    -- i.e. MORE trusted. A security default must never drift that way, so
+    it is now derived from the enum and asserted here."""
+    import re
+    m = re.search(r"taint INTEGER NOT NULL DEFAULT (\d+)", TAINT_SCHEMA)
+    assert m, "taint column default not found in DDL"
+    assert Taint(int(m.group(1))) is Taint.WEB
+
 
 def test_combine_takes_the_weakest_link():
     assert Taint.combine([Taint.PRINCIPAL, Taint.WEB]) == Taint.WEB

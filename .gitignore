@@ -12,3 +12,12 @@ falsification_report.txt
 .llm_model
 llama/
 models/
+
+# Python artifacts (the root ignore previously lacked these, so genesis-v2's
+# bytecode was committed; project-genesis/.gitignore had them all along)
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
