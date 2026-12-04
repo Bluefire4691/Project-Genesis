@@ -17,7 +17,7 @@ anything else:
 | | What it is | State |
 |---|---|---|
 | **[`project-genesis/`](project-genesis/)** | **v1**, the symbolic architecture. 26k lines of `src/`, 1,416 tests, a GUI, 36 shipped milestones. | **Measurably plateaued.** Retained as reference and comparison baseline. |
-| **[`genesis-v2/`](genesis-v2/)** | **v2**, being built now on modern ML. 112 tests, no model required to run them. | Phase 0. Compute abstraction and the trust lattice have landed. |
+| **[`genesis-v2/`](genesis-v2/)** | **v2**, being built now on modern ML. 194 tests, no model required to run them. | Phase 0. Compute abstraction and the trust lattice have landed. |
 | **[`docs/v2/`](docs/v2/)** | The v2 design record: research survey, architecture, evaluation criteria, corpus, epistemics, salvage audit. | Current. |
 
 ### Why v1 stopped

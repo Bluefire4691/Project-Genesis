@@ -26,16 +26,20 @@ A local, always-on learning agent. Portable by construction.
    evaluation harness and could not tell a stalled system from a slow one.
 6. **Provenance is enforced in Python, not asked for in the prompt.** Every
    value carries an integrity label; propagation takes the MAX; privileged
-   sinks have ceilings. Delimiter defenses are theater against a frozen
-   model — it infers speaker role from writing style, not from tags — so the
-   boundary is a type the untrusted path cannot cross. See `genesis/trust.py`
-   and `genesis/prompting.py`.
+   sinks have ceilings, and an undeclared sink fails closed. Delimiter
+   defenses are theater against a frozen model — it infers speaker role from
+   writing style, not from tags. The real boundary is the taint label, which
+   a SQLite trigger enforces on UPDATE and on reinsertion alike; the
+   `Instruction`/`Untrusted` types are the ergonomic layer above it, and
+   `Instruction`'s docstring names the four laundering paths Python cannot
+   close rather than claiming none exist. See `genesis/trust.py` and
+   `genesis/prompting.py`.
 
 ## Quick start
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest tests/ -q          # 112 tests, no model required
+python -m pytest tests/ -q          # 194 tests, no model required
 python tools/lint_vendor_strings.py .
 ```
 
